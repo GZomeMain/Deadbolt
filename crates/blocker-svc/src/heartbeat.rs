@@ -6,13 +6,14 @@ use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use shared::browser::identify_browser;
 use shared::hmac_auth::{generate_nonce_hex, generate_session_secret, verify_pong_hmac};
 use shared::os::ProcessInfo;
 use shared::protocol::{
-    BrowserHeartbeatStatus, HbClientMessage, HbServerMessage,
+    build_sync_message, BrowserHeartbeatStatus, HbClientMessage, HbServerMessage,
 };
-use shared::schema::EffectiveRule;
+use shared::schema::{BlockProfile, EffectiveRule};
 use shared::scm::{read_hklm_string, sha256_file_hex};
 use shared::{CHROMIUM_EXT_ID, GECKO_EXT_ID, INTEGRITY_REG_PATH};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH};
@@ -174,6 +175,7 @@ pub struct BrowserSession {
     pub last_valid_pong_ms: Option<u64>,
     pub acked_rules_version: u64,
     pub youtube_active: bool,
+    pub active_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +233,22 @@ impl HeartbeatCoordinator {
         })
     }
 
+    pub fn active_hosts(&self, now_mono_ms: u64) -> Vec<String> {
+        let mut hosts = HashSet::new();
+        for s in self.sessions.values() {
+            let fresh = s.connected
+                && s.last_valid_pong_ms
+                    .map(|ts| now_mono_ms.saturating_sub(ts) <= HEARTBEAT_EXPIRE_MS)
+                    .unwrap_or(false);
+            if fresh {
+                for h in &s.active_hosts {
+                    hosts.insert(h.clone());
+                }
+            }
+        }
+        hosts.into_iter().collect()
+    }
+
     /// Processes a `Hello` or `Pong` from `blocker-nmh`, returning any immediate server messages (`Sync`).
     pub fn on_client_message(
         &mut self,
@@ -238,6 +256,27 @@ impl HeartbeatCoordinator {
         now_mono_ms: u64,
         active_rule: Option<&EffectiveRule>,
         rules_version: u64,
+    ) -> (u32, Vec<HbServerMessage>) {
+        self.on_client_message_with_blocks(
+            msg,
+            now_mono_ms,
+            active_rule,
+            rules_version,
+            &[],
+            Utc::now(),
+        )
+    }
+
+    /// Processes a `Hello` or `Pong` from `blocker-nmh`, returning enriched `Sync` payloads
+    /// containing `BlockProfileSummary` items evaluated at `trusted_utc`.
+    pub fn on_client_message_with_blocks(
+        &mut self,
+        msg: HbClientMessage,
+        now_mono_ms: u64,
+        active_rule: Option<&EffectiveRule>,
+        rules_version: u64,
+        blocks: &[BlockProfile],
+        trusted_utc: DateTime<Utc>,
     ) -> (u32, Vec<HbServerMessage>) {
         match msg {
             HbClientMessage::Hello {
@@ -266,6 +305,7 @@ impl HeartbeatCoordinator {
                         last_valid_pong_ms: None,
                         acked_rules_version: client_ver,
                         youtube_active: false,
+                        active_hosts: Vec::new(),
                     });
                 entry.connected = true;
                 entry.browser_exe = browser_exe;
@@ -274,11 +314,13 @@ impl HeartbeatCoordinator {
                 entry.pending_nonce = None;
                 entry.acked_rules_version = client_ver;
 
-                let sync = HbServerMessage::Sync {
+                let sync = build_sync_message(
                     rules_version,
-                    rules: active_rule.cloned(),
-                    session_secret: Some(hex::encode(self.session_secret)),
-                };
+                    active_rule.cloned(),
+                    blocks,
+                    trusted_utc,
+                    Some(hex::encode(self.session_secret)),
+                );
                 (root_browser_pid, vec![sync])
             }
             HbClientMessage::Pong {
@@ -289,6 +331,7 @@ impl HeartbeatCoordinator {
                 browser_exe: _,
                 hmac,
                 youtube_active,
+                active_hosts,
             } => {
                 if !Self::is_allowed_ext_id(&ext_id) {
                     log_hb_debug(&format!(
@@ -340,16 +383,25 @@ impl HeartbeatCoordinator {
                 sess.pending_nonce = None;
                 sess.acked_rules_version = client_ver;
                 sess.youtube_active = youtube_active;
+                sess.active_hosts = active_hosts;
 
                 if client_ver < rules_version {
-                    let sync = HbServerMessage::Sync {
+                    let sync = build_sync_message(
                         rules_version,
-                        rules: active_rule.cloned(),
-                        session_secret: None,
-                    };
+                        active_rule.cloned(),
+                        blocks,
+                        trusted_utc,
+                        None,
+                    );
                     return (root_browser_pid, vec![sync]);
                 }
                 (root_browser_pid, Vec::new())
+            }
+            HbClientMessage::StartBlock { .. }
+            | HbClientMessage::StartQuickLock { .. }
+            | HbClientMessage::RequestSync { .. } => {
+                log_hb_debug("[BlockerHB] ignoring admin-only client message on heartbeat pipe");
+                (0, Vec::new())
             }
         }
     }
@@ -592,6 +644,8 @@ mod tests {
                 }],
                 exempt_renderer_exes: vec![],
                 youtube: None,
+                websites: None,
+                block_pip: false,
             },
             3600,
         )
@@ -658,6 +712,7 @@ mod tests {
                 browser_exe: "zen.exe".into(),
                 hmac: "0000".into(),
                 youtube_active: false,
+                active_hosts: vec![],
             },
             2_500,
             Some(&rule),
@@ -676,6 +731,7 @@ mod tests {
                 browser_exe: "zen.exe".into(),
                 hmac: valid_hmac,
                 youtube_active: false,
+                active_hosts: vec![],
             },
             3_000,
             Some(&rule),
@@ -747,6 +803,7 @@ mod tests {
                 browser_exe: "zen.exe".into(),
                 hmac,
                 youtube_active: false,
+                active_hosts: vec![],
             },
             1_200,
             None,
@@ -778,6 +835,7 @@ mod tests {
                 browser_exe: "zen.exe".into(),
                 hmac: hmac2,
                 youtube_active: false,
+                active_hosts: vec![],
             },
             4_100,
             None,
@@ -844,5 +902,98 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hello_sync_includes_enriched_profiles_and_ignores_admin_commands() {
+        use shared::protocol::{LockKind, RoutinePhase};
+        use shared::schema::{LockType, UnlockMethod};
+
+        let mut hb = HeartbeatCoordinator::with_secret([0x33; 32]);
+        let blocks = vec![
+            BlockProfile {
+                id: "allow-1".into(),
+                name: "YT Allowance".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Allowance {
+                    daily_budget_secs: 900,
+                    used_today_secs: 300,
+                    last_reset_day: "2026-12-08".into(),
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+            BlockProfile {
+                id: "routine-1".into(),
+                name: "Deep Work".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Routine {
+                    work_secs: 1500,
+                    break_secs: 300,
+                    remaining_cycles: 4,
+                    in_break: false,
+                    phase_remaining_secs: 1200,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+        ];
+
+        let now_utc = Utc::now();
+        let (_, replies) = hb.on_client_message_with_blocks(
+            HbClientMessage::Hello {
+                ext_id: GECKO_EXT_ID.into(),
+                rules_version: 0,
+                root_browser_pid: 555,
+                browser_exe: "zen.exe".into(),
+            },
+            1_000,
+            None,
+            3,
+            &blocks,
+            now_utc,
+        );
+        assert_eq!(replies.len(), 1);
+        match &replies[0] {
+            HbServerMessage::Sync {
+                rules_version,
+                profiles,
+                allowance_remaining_secs,
+                routine_phase,
+                routine_phase_remaining_secs,
+                routine_remaining_cycles,
+                ..
+            } => {
+                assert_eq!(*rules_version, 3);
+                assert_eq!(profiles.len(), 2);
+                assert_eq!(profiles[0].lock_type, LockKind::Allowance);
+                assert_eq!(profiles[1].lock_type, LockKind::Routine);
+                assert_eq!(*allowance_remaining_secs, Some(600));
+                assert_eq!(*routine_phase, Some(RoutinePhase::Work));
+                assert_eq!(*routine_phase_remaining_secs, Some(1200));
+                assert_eq!(*routine_remaining_cycles, Some(4));
+            }
+            other => panic!("expected Sync, got {other:?}"),
+        }
+
+        // Admin-only NMH commands arriving on heartbeat pipe are safely ignored
+        let (pid, admin_replies) = hb.on_client_message_with_blocks(
+            HbClientMessage::StartQuickLock {
+                duration_secs: 900,
+                name: None,
+                domains: vec![],
+                block_shorts: None,
+                block_home_feed: None,
+                block_pip: false,
+                request_id: None,
+            },
+            2_000,
+            None,
+            3,
+            &blocks,
+            now_utc,
+        );
+        assert_eq!(pid, 0);
+        assert!(admin_replies.is_empty());
     }
 }
