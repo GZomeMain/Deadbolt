@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
 
@@ -140,21 +141,22 @@ fn query_process_cmdline(handle: HANDLE) -> Option<String> {
         return None;
     }
     let buf_len = needed.max(512) as usize;
-    let mut buf = vec![0u8; buf_len];
+    let word_len = buf_len.div_ceil(size_of::<u64>());
+    let mut buf = vec![0u64; word_len];
     let mut ret_len: u32 = 0;
     let status = unsafe {
         nt_query(
             handle,
             PROCESS_COMMAND_LINE_INFORMATION,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
+            buf.as_mut_ptr() as *mut u8,
+            (buf.len() * size_of::<u64>()) as u32,
             &mut ret_len,
         )
     };
     if status < 0 {
         return None;
     }
-    if buf.len() < size_of::<UnicodeString>() {
+    if buf.len() * size_of::<u64>() < size_of::<UnicodeString>() {
         return None;
     }
     let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
@@ -256,6 +258,36 @@ fn query_uncached_proc_meta(handle: HANDLE) -> CachedProcMeta {
         original_filename,
         product_name,
     }
+}
+
+/// Best-effort lookup of a live process's executable name and command line by PID.
+/// Returns `(None, None)` if the process is a system pseudo-PID, exited, or inaccessible.
+pub fn query_process_exe_and_cmdline(pid: u32) -> (Option<String>, Option<String>) {
+    if pid <= 4 {
+        return (None, None);
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if h.is_null() {
+        return (None, None);
+    }
+
+    let mut path_buf = vec![0u16; MAX_PATH as usize * 4];
+    let mut len = path_buf.len() as u32;
+    let exe_name = if unsafe { QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut len) }
+        != 0
+    {
+        let full_path = utf16_to_string(&path_buf[..len as usize]);
+        Path::new(&full_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let cmdline = query_process_cmdline(h);
+    unsafe { CloseHandle(h) };
+    (exe_name, cmdline)
 }
 
 impl ProcessEnumerator for WinProcessEnumerator {
