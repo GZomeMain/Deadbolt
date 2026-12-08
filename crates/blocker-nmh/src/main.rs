@@ -10,8 +10,11 @@ use anyhow::{bail, Context, Result};
 use shared::browser::identify_browser;
 use shared::os::{ProcessEnumerator, ProcessInfo};
 use shared::pipe::WinPipeStream;
-use shared::protocol::{read_frame, write_frame, HbClientMessage, HbServerMessage};
-use shared::PIPE_HEARTBEAT;
+use shared::protocol::{
+    build_sync_from_status, read_frame, write_frame, AdminRequest, AdminResponse, HbClientMessage,
+    HbServerMessage,
+};
+use shared::{PIPE_ADMIN, PIPE_HEARTBEAT};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, MAX_PATH};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -149,6 +152,31 @@ fn connect_hb_pipe(pipe_name: &str) -> io::Result<WinPipeStream> {
     WinPipeStream::connect_client(pipe_name)
 }
 
+trait HbPipe: Read + Write {
+    fn peek_available(&self) -> io::Result<u32>;
+}
+
+impl HbPipe for WinPipeStream {
+    fn peek_available(&self) -> io::Result<u32> {
+        WinPipeStream::peek_available(self)
+    }
+}
+
+trait AdminPipeClient: Send + Sync {
+    fn send_request(&self, req: &AdminRequest) -> std::result::Result<AdminResponse, String>;
+}
+
+struct WinAdminPipeClient;
+
+impl AdminPipeClient for WinAdminPipeClient {
+    fn send_request(&self, req: &AdminRequest) -> std::result::Result<AdminResponse, String> {
+        let mut stream = WinPipeStream::connect_client(PIPE_ADMIN)
+            .map_err(|e| format!("failed to connect to {PIPE_ADMIN}: {e}"))?;
+        write_frame(&mut stream, req).map_err(|e| format!("admin pipe write failed: {e}"))?;
+        read_frame(&mut stream).map_err(|e| format!("admin pipe read failed: {e}"))
+    }
+}
+
 fn attach_verified_browser(mut msg: HbClientMessage, ancestor: &BrowserAncestor) -> HbClientMessage {
     match &mut msg {
         HbClientMessage::Hello {
@@ -164,8 +192,117 @@ fn attach_verified_browser(mut msg: HbClientMessage, ancestor: &BrowserAncestor)
             *root_browser_pid = ancestor.root_pid;
             *browser_exe = ancestor.browser_exe.clone();
         }
+        HbClientMessage::StartBlock { .. }
+        | HbClientMessage::StartQuickLock { .. }
+        | HbClientMessage::RequestSync { .. } => {}
     }
     msg
+}
+
+fn forward_admin_command<W: Write>(
+    msg: HbClientMessage,
+    admin: &dyn AdminPipeClient,
+    stdout_w: &mut W,
+) -> io::Result<()> {
+    let (action, request_id, admin_req) = match msg {
+        HbClientMessage::StartBlock {
+            block_id,
+            duration_secs,
+            request_id,
+        } => (
+            "start_block",
+            request_id,
+            AdminRequest::StartBlock {
+                block_id,
+                duration_secs,
+            },
+        ),
+        HbClientMessage::StartQuickLock {
+            duration_secs,
+            name,
+            domains,
+            block_shorts,
+            block_home_feed,
+            block_pip,
+            request_id,
+        } => (
+            "start_quick_lock",
+            request_id,
+            AdminRequest::StartQuickLock {
+                duration_secs,
+                name,
+                domains,
+                block_shorts,
+                block_home_feed,
+                block_pip,
+            },
+        ),
+        HbClientMessage::RequestSync { request_id } => {
+            ("request_sync", request_id, AdminRequest::GetStatus)
+        }
+        HbClientMessage::Hello { .. } | HbClientMessage::Pong { .. } => return Ok(()),
+    };
+
+    match admin.send_request(&admin_req) {
+        Ok(AdminResponse::Ok { message, status }) => {
+            let sync = build_sync_from_status(&status);
+            write_frame(stdout_w, &sync)?;
+            let ack = HbServerMessage::CommandResult {
+                request_id,
+                action: action.to_string(),
+                ok: true,
+                message,
+                rules_version: Some(status.rules_version),
+            };
+            write_frame(stdout_w, &ack)?;
+        }
+        Ok(AdminResponse::Status { status }) => {
+            let sync = build_sync_from_status(&status);
+            write_frame(stdout_w, &sync)?;
+            if action != "request_sync" {
+                let ack = HbServerMessage::CommandResult {
+                    request_id,
+                    action: action.to_string(),
+                    ok: true,
+                    message: "ok".to_string(),
+                    rules_version: Some(status.rules_version),
+                };
+                write_frame(stdout_w, &ack)?;
+            }
+        }
+        Ok(AdminResponse::Error { message }) => {
+            let err_ack = HbServerMessage::CommandResult {
+                request_id,
+                action: action.to_string(),
+                ok: false,
+                message,
+                rules_version: None,
+            };
+            write_frame(stdout_w, &err_ack)?;
+        }
+        Ok(AdminResponse::UnlockChallenge { .. }) => {
+            let err_ack = HbServerMessage::CommandResult {
+                request_id,
+                action: action.to_string(),
+                ok: false,
+                message: "unexpected unlock challenge response".to_string(),
+                rules_version: None,
+            };
+            write_frame(stdout_w, &err_ack)?;
+        }
+        Err(err) => {
+            log_nmh(&format!("admin forward error ({action}): {err}"));
+            let err_ack = HbServerMessage::CommandResult {
+                request_id,
+                action: action.to_string(),
+                ok: false,
+                message: err,
+                rules_version: None,
+            };
+            write_frame(stdout_w, &err_ack)?;
+        }
+    }
+    Ok(())
 }
 
 fn log_nmh(msg: &str) {
@@ -198,15 +335,17 @@ fn log_nmh(msg: &str) {
     }
 }
 
-fn run_bridge<R, W>(
+fn run_bridge<R, W, P>(
     mut stdin_r: R,
     mut stdout_w: W,
-    mut pipe: WinPipeStream,
+    mut pipe: P,
+    admin: &dyn AdminPipeClient,
     ancestor: Arc<BrowserAncestor>,
 ) -> Result<()>
 where
     R: Read + Send + 'static,
-    W: Write + Send + 'static,
+    W: Write,
+    P: HbPipe,
 {
     let (stdin_tx, stdin_rx) = std::sync::mpsc::channel::<HbClientMessage>();
     let stdin_reader = std::thread::spawn(move || loop {
@@ -226,17 +365,29 @@ where
     // Single-threaded PeekNamedPipe loop owning `pipe` exclusively so writes never block behind ReadFile.
     loop {
         while let Ok(msg) = stdin_rx.try_recv() {
-            let is_hello = matches!(msg, HbClientMessage::Hello { .. });
-            let bound = attach_verified_browser(msg, &ancestor);
-            if is_hello {
-                log_nmh(&format!(
-                    "forwarding initial hello for root_pid={} browser_exe={}",
-                    ancestor.root_pid, ancestor.browser_exe
-                ));
-            }
-            if let Err(e) = write_frame(&mut pipe, &bound) {
-                log_nmh(&format!("pipe write error: {e}"));
-                return Ok(());
+            match msg {
+                HbClientMessage::StartBlock { .. }
+                | HbClientMessage::StartQuickLock { .. }
+                | HbClientMessage::RequestSync { .. } => {
+                    if let Err(e) = forward_admin_command(msg, admin, &mut stdout_w) {
+                        log_nmh(&format!("stdout write_frame error on admin command: {e}"));
+                        return Ok(());
+                    }
+                }
+                other => {
+                    let is_hello = matches!(other, HbClientMessage::Hello { .. });
+                    let bound = attach_verified_browser(other, &ancestor);
+                    if is_hello {
+                        log_nmh(&format!(
+                            "forwarding initial hello for root_pid={} browser_exe={}",
+                            ancestor.root_pid, ancestor.browser_exe
+                        ));
+                    }
+                    if let Err(e) = write_frame(&mut pipe, &bound) {
+                        log_nmh(&format!("pipe write error: {e}"));
+                        return Ok(());
+                    }
+                }
             }
         }
 
@@ -321,7 +472,7 @@ fn main() -> Result<()> {
 
     let stdin = io::stdin();
     let stdout = io::stdout();
-    run_bridge(stdin, stdout, pipe, Arc::new(ancestor))
+    run_bridge(stdin, stdout, pipe, &WinAdminPipeClient, Arc::new(ancestor))
 }
 
 #[cfg(test)]
@@ -409,5 +560,245 @@ mod tests {
             proc_entry(300, 50, 200, "blocker-nmh.exe"),
         ];
         assert!(resolve_root_browser_pid(300, &non_browser).is_none());
+    }
+
+    struct MockAdminClient {
+        requests: std::sync::Mutex<Vec<AdminRequest>>,
+        response: std::sync::Mutex<std::result::Result<AdminResponse, String>>,
+    }
+
+    impl AdminPipeClient for MockAdminClient {
+        fn send_request(&self, req: &AdminRequest) -> std::result::Result<AdminResponse, String> {
+            self.requests.lock().unwrap().push(req.clone());
+            self.response.lock().unwrap().clone()
+        }
+    }
+
+    struct MockHbPipe {
+        written: Vec<u8>,
+    }
+
+    impl Read for MockHbPipe {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for MockHbPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl HbPipe for MockHbPipe {
+        fn peek_available(&self) -> io::Result<u32> {
+            Ok(0)
+        }
+    }
+
+    fn sample_status() -> shared::protocol::ServiceStatus {
+        use shared::schema::{BlockProfile, BlockRule, EffectiveRule, LockType, UnlockMethod};
+        let block = BlockProfile {
+            id: "quick-lock".into(),
+            name: "Quick Lock".into(),
+            enabled: true,
+            rule: BlockRule::default(),
+            lock_type: LockType::Timer {
+                remaining_monotonic_secs: 1800,
+            },
+            unlock_method: UnlockMethod::Unbreakable,
+        };
+        shared::protocol::ServiceStatus {
+            rules_version: 5,
+            locked: true,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+            blocks: vec![block],
+            effective_rule: EffectiveRule {
+                locked: true,
+                remaining_monotonic_secs: 1800,
+                ..Default::default()
+            },
+            browser_heartbeats: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn forwards_start_block_and_quick_lock_and_emits_sync_plus_ack() {
+        let admin = MockAdminClient {
+            requests: std::sync::Mutex::new(Vec::new()),
+            response: std::sync::Mutex::new(Ok(AdminResponse::Ok {
+                message: "started quick lock for 1800s".into(),
+                status: sample_status(),
+            })),
+        };
+
+        let mut stdin_bytes = Vec::new();
+        write_frame(
+            &mut stdin_bytes,
+            &HbClientMessage::Hello {
+                ext_id: shared::GECKO_EXT_ID.into(),
+                rules_version: 1,
+                root_browser_pid: 0,
+                browser_exe: String::new(),
+            },
+        )
+        .unwrap();
+        write_frame(
+            &mut stdin_bytes,
+            &HbClientMessage::StartQuickLock {
+                duration_secs: 1800,
+                name: Some("Sprint".into()),
+                domains: vec!["reddit.com".into()],
+                block_shorts: Some(true),
+                block_home_feed: None,
+                block_pip: false,
+                request_id: Some("req-ql".into()),
+            },
+        )
+        .unwrap();
+        write_frame(
+            &mut stdin_bytes,
+            &HbClientMessage::StartBlock {
+                block_id: "study".into(),
+                duration_secs: None,
+                request_id: Some("req-sb".into()),
+            },
+        )
+        .unwrap();
+
+        let mut stdout_bytes = Vec::new();
+        let pipe = MockHbPipe {
+            written: Vec::new(),
+        };
+        let ancestor = Arc::new(BrowserAncestor {
+            root_pid: 4242,
+            browser_exe: "zen.exe".into(),
+        });
+
+        // Use run_bridge via a pipe wrapper we can inspect? Actually MockHbPipe is moved into run_bridge,
+        // so test run_bridge directly for stdin->stdout and forward_admin_command for error paths.
+        run_bridge(
+            io::Cursor::new(stdin_bytes),
+            &mut stdout_bytes,
+            pipe,
+            &admin,
+            ancestor,
+        )
+        .unwrap();
+
+        let sent = admin.requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(
+            &sent[0],
+            AdminRequest::StartQuickLock {
+                duration_secs: 1800,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &sent[1],
+            AdminRequest::StartBlock { block_id, .. } if block_id == "study"
+        ));
+
+        // stdout should contain: Sync + CommandResult (for StartQuickLock), then Sync + CommandResult (for StartBlock)
+        let mut cur = io::Cursor::new(stdout_bytes);
+        let m1: HbServerMessage = read_frame(&mut cur).unwrap();
+        let m2: HbServerMessage = read_frame(&mut cur).unwrap();
+        let m3: HbServerMessage = read_frame(&mut cur).unwrap();
+        let m4: HbServerMessage = read_frame(&mut cur).unwrap();
+
+        assert!(matches!(
+            m1,
+            HbServerMessage::Sync {
+                rules_version: 5,
+                ref profiles,
+                ..
+            } if profiles.len() == 1 && profiles[0].id == "quick-lock"
+        ));
+        assert_eq!(
+            m2,
+            HbServerMessage::CommandResult {
+                request_id: Some("req-ql".into()),
+                action: "start_quick_lock".into(),
+                ok: true,
+                message: "started quick lock for 1800s".into(),
+                rules_version: Some(5),
+            }
+        );
+        assert!(matches!(m3, HbServerMessage::Sync { rules_version: 5, .. }));
+        assert_eq!(
+            m4,
+            HbServerMessage::CommandResult {
+                request_id: Some("req-sb".into()),
+                action: "start_block".into(),
+                ok: true,
+                message: "started quick lock for 1800s".into(),
+                rules_version: Some(5),
+            }
+        );
+    }
+
+    #[test]
+    fn forward_admin_command_returns_clean_error_ack_and_handles_request_sync() {
+        let admin_err = MockAdminClient {
+            requests: std::sync::Mutex::new(Vec::new()),
+            response: std::sync::Mutex::new(Ok(AdminResponse::Error {
+                message: "block 'missing' not found".into(),
+            })),
+        };
+        let mut out = Vec::new();
+        forward_admin_command(
+            HbClientMessage::StartBlock {
+                block_id: "missing".into(),
+                duration_secs: None,
+                request_id: Some("r-err".into()),
+            },
+            &admin_err,
+            &mut out,
+        )
+        .unwrap();
+        let mut cur = io::Cursor::new(out);
+        let msg: HbServerMessage = read_frame(&mut cur).unwrap();
+        assert_eq!(
+            msg,
+            HbServerMessage::CommandResult {
+                request_id: Some("r-err".into()),
+                action: "start_block".into(),
+                ok: false,
+                message: "block 'missing' not found".into(),
+                rules_version: None,
+            }
+        );
+
+        let admin_sync = MockAdminClient {
+            requests: std::sync::Mutex::new(Vec::new()),
+            response: std::sync::Mutex::new(Ok(AdminResponse::Status {
+                status: sample_status(),
+            })),
+        };
+        let mut out_sync = Vec::new();
+        forward_admin_command(
+            HbClientMessage::RequestSync {
+                request_id: Some("r-sync".into()),
+            },
+            &admin_sync,
+            &mut out_sync,
+        )
+        .unwrap();
+        let mut cur_sync = io::Cursor::new(out_sync);
+        let sync_msg: HbServerMessage = read_frame(&mut cur_sync).unwrap();
+        assert!(matches!(
+            sync_msg,
+            HbServerMessage::Sync {
+                rules_version: 5,
+                ref profiles,
+                ..
+            } if profiles.len() == 1
+        ));
     }
 }

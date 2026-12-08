@@ -35,16 +35,21 @@ function getOrCreateDeterministicChromiumKey() {
 }
 
 const YOUTUBE_MATCHES = ["*://*.youtube.com/*", "*://*.youtube-nocookie.com/*"];
+const ALL_URLS_MATCHES = ["<all_urls>"];
 
 function buildManifests(keyB64) {
   const mv3 = {
     manifest_version: 3,
     name: "Deadbolt",
     version: "0.1.0",
-    description: "Deadbolt YouTube channel allowlist/blocklist and fail-closed browser heartbeat enforcer.",
+    description: "Deadbolt website, YouTube channel, PiP, and fail-closed browser heartbeat enforcer.",
     key: keyB64,
     permissions: ["nativeMessaging", "tabs", "storage", "webNavigation"],
-    host_permissions: YOUTUBE_MATCHES,
+    host_permissions: ALL_URLS_MATCHES,
+    action: {
+      default_popup: "popup.html",
+      default_title: "Deadbolt",
+    },
     background: {
       service_worker: "background.js",
     },
@@ -63,11 +68,25 @@ function buildManifests(keyB64) {
         world: "ISOLATED",
         all_frames: true,
       },
+      {
+        matches: ALL_URLS_MATCHES,
+        js: ["site-main.js"],
+        run_at: "document_start",
+        world: "MAIN",
+        all_frames: true,
+      },
+      {
+        matches: ALL_URLS_MATCHES,
+        js: ["site-isolated.js"],
+        run_at: "document_start",
+        world: "ISOLATED",
+        all_frames: true,
+      },
     ],
     web_accessible_resources: [
       {
         resources: ["blocked.html", "blocked.js", "blocked.css"],
-        matches: YOUTUBE_MATCHES,
+        matches: ALL_URLS_MATCHES,
       },
     ],
   };
@@ -76,8 +95,12 @@ function buildManifests(keyB64) {
     manifest_version: 2,
     name: "Deadbolt",
     version: "0.1.0",
-    description: "Deadbolt YouTube channel allowlist/blocklist and fail-closed browser heartbeat enforcer.",
-    permissions: ["nativeMessaging", "tabs", "storage", "webNavigation", ...YOUTUBE_MATCHES],
+    description: "Deadbolt website, YouTube channel, PiP, and fail-closed browser heartbeat enforcer.",
+    permissions: ["nativeMessaging", "tabs", "storage", "webNavigation", ...ALL_URLS_MATCHES],
+    browser_action: {
+      default_popup: "popup.html",
+      default_title: "Deadbolt",
+    },
     background: {
       scripts: ["background.js"],
       persistent: true,
@@ -89,8 +112,20 @@ function buildManifests(keyB64) {
         run_at: "document_start",
         all_frames: true,
       },
+      {
+        matches: ALL_URLS_MATCHES,
+        js: ["site-isolated.js"],
+        run_at: "document_start",
+        all_frames: true,
+      },
     ],
-    web_accessible_resources: ["yt-main.js", "blocked.html", "blocked.js", "blocked.css"],
+    web_accessible_resources: [
+      "yt-main.js",
+      "site-main.js",
+      "blocked.html",
+      "blocked.js",
+      "blocked.css",
+    ],
   };
 
   const chromiumMv2 = {
@@ -128,7 +163,10 @@ async function main() {
         path.join(srcDir, "background.ts"),
         path.join(srcDir, "yt-main.ts"),
         path.join(srcDir, "yt-isolated.ts"),
+        path.join(srcDir, "site-main.ts"),
+        path.join(srcDir, "site-isolated.ts"),
         path.join(srcDir, "blocked.ts"),
+        path.join(srcDir, "popup.ts"),
       ],
       outdir: outDir,
       bundle: true,
@@ -141,6 +179,8 @@ async function main() {
 
     fs.copyFileSync(path.join(srcDir, "blocked.html"), path.join(outDir, "blocked.html"));
     fs.copyFileSync(path.join(srcDir, "blocked.css"), path.join(outDir, "blocked.css"));
+    fs.copyFileSync(path.join(srcDir, "popup.html"), path.join(outDir, "popup.html"));
+    fs.copyFileSync(path.join(srcDir, "popup.css"), path.join(outDir, "popup.css"));
     fs.writeFileSync(
       path.join(outDir, "manifest.json"),
       JSON.stringify(manifest, null, 2) + "\n",

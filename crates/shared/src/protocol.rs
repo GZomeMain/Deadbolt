@@ -1,10 +1,111 @@
 use std::io::{self, Read, Write};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{BlockProfile, EffectiveRule};
+use crate::schema::{BlockProfile, EffectiveRule, LockType};
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockKind {
+    Timer,
+    Schedule,
+    Allowance,
+    Routine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutinePhase {
+    Work,
+    Break,
+}
+
+/// Compact summary of a saved `BlockProfile` sent to the browser extension in `sync` payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub lock_type: LockKind,
+    pub locked: bool,
+    #[serde(default)]
+    pub actively_blocking: bool,
+    pub remaining_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_remaining_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_daily_budget_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_phase: Option<RoutinePhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_remaining_cycles: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_phase_remaining_secs: Option<u64>,
+}
+
+impl BlockProfileSummary {
+    /// Builds a `BlockProfileSummary` for `profile` evaluated at `now_utc`.
+    pub fn from_profile(profile: &BlockProfile, now_utc: DateTime<Utc>) -> Self {
+        let locked = profile.is_locked_at(now_utc);
+        let actively_blocking = profile.is_actively_blocking(now_utc);
+        let remaining_secs = profile.display_remaining_secs(now_utc);
+        let mut allowance_remaining_secs = None;
+        let mut allowance_daily_budget_secs = None;
+        let mut routine_phase = None;
+        let mut routine_remaining_cycles = None;
+        let mut routine_phase_remaining_secs = None;
+
+        let lock_type = match &profile.lock_type {
+            LockType::Timer { .. } => LockKind::Timer,
+            LockType::Schedule { .. } => LockKind::Schedule,
+            LockType::Allowance {
+                daily_budget_secs,
+                used_today_secs,
+                ..
+            } => {
+                allowance_remaining_secs =
+                    Some(daily_budget_secs.saturating_sub(*used_today_secs));
+                allowance_daily_budget_secs = Some(*daily_budget_secs);
+                LockKind::Allowance
+            }
+            LockType::Routine {
+                remaining_cycles,
+                in_break,
+                phase_remaining_secs,
+                ..
+            } => {
+                if locked {
+                    routine_phase = Some(if *in_break {
+                        RoutinePhase::Break
+                    } else {
+                        RoutinePhase::Work
+                    });
+                }
+                routine_remaining_cycles = Some(*remaining_cycles);
+                routine_phase_remaining_secs = Some(*phase_remaining_secs);
+                LockKind::Routine
+            }
+        };
+
+        Self {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            enabled: profile.enabled,
+            lock_type,
+            locked,
+            actively_blocking,
+            remaining_secs,
+            allowance_remaining_secs,
+            allowance_daily_budget_secs,
+            routine_phase,
+            routine_remaining_cycles,
+            routine_phase_remaining_secs,
+        }
+    }
+}
 
 /// Messages sent from `blocker-svc` -> `blocker-nmh` -> browser extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,7 +120,72 @@ pub enum HbServerMessage {
         rules: Option<EffectiveRule>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_secret: Option<String>,
+        #[serde(default)]
+        profiles: Vec<BlockProfileSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowance_remaining_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routine_phase: Option<RoutinePhase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routine_phase_remaining_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routine_remaining_cycles: Option<u32>,
     },
+    CommandResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        action: String,
+        ok: bool,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rules_version: Option<u64>,
+    },
+}
+
+/// Constructs an enriched `HbServerMessage::Sync` payload from current `blocks` and `effective_rule`.
+pub fn build_sync_message(
+    rules_version: u64,
+    rules: Option<EffectiveRule>,
+    blocks: &[BlockProfile],
+    now_utc: DateTime<Utc>,
+    session_secret: Option<String>,
+) -> HbServerMessage {
+    let profiles: Vec<BlockProfileSummary> = blocks
+        .iter()
+        .map(|b| BlockProfileSummary::from_profile(b, now_utc))
+        .collect();
+
+    let allowance_remaining_secs = profiles
+        .iter()
+        .filter(|p| p.locked && p.lock_type == LockKind::Allowance)
+        .filter_map(|p| p.allowance_remaining_secs)
+        .min();
+
+    let active_routine = profiles
+        .iter()
+        .find(|p| p.locked && p.lock_type == LockKind::Routine);
+
+    HbServerMessage::Sync {
+        rules_version,
+        rules,
+        session_secret,
+        allowance_remaining_secs,
+        routine_phase: active_routine.and_then(|r| r.routine_phase),
+        routine_phase_remaining_secs: active_routine.and_then(|r| r.routine_phase_remaining_secs),
+        routine_remaining_cycles: active_routine.and_then(|r| r.routine_remaining_cycles),
+        profiles,
+    }
+}
+
+/// Builds an enriched `HbServerMessage::Sync` from a `ServiceStatus` snapshot.
+pub fn build_sync_from_status(status: &ServiceStatus) -> HbServerMessage {
+    build_sync_message(
+        status.rules_version,
+        Some(status.effective_rule.clone()),
+        &status.blocks,
+        Utc::now(),
+        None,
+    )
 }
 
 /// Messages sent from browser extension -> `blocker-nmh` -> `blocker-svc`.
@@ -45,10 +211,38 @@ pub enum HbClientMessage {
         hmac: String,
         #[serde(default)]
         youtube_active: bool,
+        #[serde(default)]
+        active_hosts: Vec<String>,
+    },
+    StartBlock {
+        block_id: String,
+        #[serde(default)]
+        duration_secs: Option<u64>,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    StartQuickLock {
+        duration_secs: u64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        domains: Vec<String>,
+        #[serde(default)]
+        block_shorts: Option<bool>,
+        #[serde(default)]
+        block_home_feed: Option<bool>,
+        #[serde(default)]
+        block_pip: bool,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    RequestSync {
+        #[serde(default)]
+        request_id: Option<String>,
     },
 }
 
-/// Requests sent from `blocker-ctl` / `blocker-ui` -> `blocker-svc` over `\\.\pipe\BlockerAdmin`.
+/// Requests sent from `blocker-ctl` / `blocker-ui` / `blocker-nmh` -> `blocker-svc` over `\\.\pipe\BlockerAdmin`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AdminRequest {
@@ -58,6 +252,24 @@ pub enum AdminRequest {
     ExtendBlock { block_id: String, add_seconds: u64 },
     RequestUnlockChallenge { block_id: String },
     SubmitUnlockChallenge { block_id: String, response: String },
+    StartBlock {
+        block_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u64>,
+    },
+    StartQuickLock {
+        duration_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default)]
+        domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_shorts: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_home_feed: Option<bool>,
+        #[serde(default)]
+        block_pip: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +349,7 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::{BlockRule, UnlockMethod};
     use std::io::Cursor;
 
     #[test]
@@ -150,5 +363,133 @@ mod tests {
         let mut cur = Cursor::new(buf);
         let decoded: HbServerMessage = read_frame(&mut cur).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn sync_payload_enrichment_and_backwards_compatible_deserialization() {
+        let now = Utc::now();
+        let blocks = vec![
+            BlockProfile {
+                id: "study".into(),
+                name: "Study".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Timer {
+                    remaining_monotonic_secs: 1800,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+            BlockProfile {
+                id: "yt-allow".into(),
+                name: "YT Allowance".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Allowance {
+                    daily_budget_secs: 1200,
+                    used_today_secs: 300,
+                    last_reset_day: "2026-12-08".into(),
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+            BlockProfile {
+                id: "pomo".into(),
+                name: "Pomodoro".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Routine {
+                    work_secs: 1500,
+                    break_secs: 300,
+                    remaining_cycles: 3,
+                    in_break: true,
+                    phase_remaining_secs: 240,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+        ];
+
+        let sync = build_sync_message(9, Some(EffectiveRule::default()), &blocks, now, None);
+        let json = serde_json::to_string(&sync).unwrap();
+        let decoded: HbServerMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(sync, decoded);
+
+        match decoded {
+            HbServerMessage::Sync {
+                profiles,
+                allowance_remaining_secs,
+                routine_phase,
+                routine_phase_remaining_secs,
+                routine_remaining_cycles,
+                ..
+            } => {
+                assert_eq!(profiles.len(), 3);
+                assert_eq!(profiles[0].lock_type, LockKind::Timer);
+                assert!(profiles[0].locked);
+                assert_eq!(profiles[0].remaining_secs, 1800);
+                assert_eq!(profiles[1].lock_type, LockKind::Allowance);
+                assert_eq!(profiles[1].allowance_remaining_secs, Some(900));
+                assert_eq!(profiles[2].lock_type, LockKind::Routine);
+                assert_eq!(profiles[2].routine_phase, Some(RoutinePhase::Break));
+                assert_eq!(allowance_remaining_secs, Some(900));
+                assert_eq!(routine_phase, Some(RoutinePhase::Break));
+                assert_eq!(routine_phase_remaining_secs, Some(240));
+                assert_eq!(routine_remaining_cycles, Some(3));
+            }
+            other => panic!("expected Sync, got {other:?}"),
+        }
+
+        // Legacy sync JSON without new fields deserializes cleanly via serde defaults
+        let legacy_json = r#"{"type":"sync","rules_version":1,"rules":null}"#;
+        let legacy_decoded: HbServerMessage = serde_json::from_str(legacy_json).unwrap();
+        assert!(matches!(
+            legacy_decoded,
+            HbServerMessage::Sync {
+                rules_version: 1,
+                rules: None,
+                profiles,
+                allowance_remaining_secs: None,
+                routine_phase: None,
+                ..
+            } if profiles.is_empty()
+        ));
+    }
+
+    #[test]
+    fn client_nmh_commands_and_command_result_roundtrip() {
+        let start_json = r#"{"type":"start_block","block_id":"study","request_id":"r1"}"#;
+        let start_msg: HbClientMessage = serde_json::from_str(start_json).unwrap();
+        assert_eq!(
+            start_msg,
+            HbClientMessage::StartBlock {
+                block_id: "study".into(),
+                duration_secs: None,
+                request_id: Some("r1".into()),
+            }
+        );
+
+        let quick_json = r#"{"type":"start_quick_lock","duration_secs":1800,"domains":["reddit.com"],"request_id":"r2"}"#;
+        let quick_msg: HbClientMessage = serde_json::from_str(quick_json).unwrap();
+        assert_eq!(
+            quick_msg,
+            HbClientMessage::StartQuickLock {
+                duration_secs: 1800,
+                name: None,
+                domains: vec!["reddit.com".into()],
+                block_shorts: None,
+                block_home_feed: None,
+                block_pip: false,
+                request_id: Some("r2".into()),
+            }
+        );
+
+        let result = HbServerMessage::CommandResult {
+            request_id: Some("r2".into()),
+            action: "start_quick_lock".into(),
+            ok: true,
+            message: "started quick lock".into(),
+            rules_version: Some(4),
+        };
+        let encoded = serde_json::to_string(&result).unwrap();
+        let decoded: HbServerMessage = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(result, decoded);
     }
 }

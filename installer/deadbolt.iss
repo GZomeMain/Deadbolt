@@ -1,23 +1,26 @@
 ; Deadbolt Inno Setup Installer Script
-; Packages release Rust binaries, Native Messaging manifests, multi-target extensions, and services.
+; Packages release Rust binaries, Native Messaging manifests, signed Gecko XPI, and Windows services.
+; Note: Zen policies.json uses Extension ID "deadbolt@deadbolt.invalid" per installer specification
+; (whereas extension/build.mjs and manifests/nmh-mozilla.json currently reference "blocker@local").
 
 #define MyAppName "Deadbolt"
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
 #define MyAppExeName "blocker-ui.exe"
+#define GeckoPolicyExtId "deadbolt@deadbolt.invalid"
 
 [Setup]
 AppId={{8D6B4A7E-5D9F-4C2B-9A21-6E0D7C5F1B90}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-DefaultDirName={commonpf64}\Blocker
+DefaultDirName={autopf}\Blocker
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputDir=..\target\installer
-OutputBaseFilename=Deadbolt-Setup-{#MyAppVersion}
+OutputDir=..\dist
+OutputBaseFilename=Deadbolt-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -37,69 +40,233 @@ Source: "..\target\release\blocker-watchdog.exe"; DestDir: "{app}"; Flags: ignor
 Source: "..\target\release\blocker-nmh.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\blocker-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\blocker-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\manifests\nmh-chromium.json"; DestDir: "{app}\manifests"; Flags: ignoreversion
-Source: "..\manifests\nmh-mozilla.json"; DestDir: "{app}\manifests"; Flags: ignoreversion
-Source: "..\extension\dist\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\scripts\*"; DestDir: "{app}\scripts"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\manifests\nmh-chromium.json"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\manifests\nmh-mozilla.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\extension\dist\signed\deadbolt.xpi"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ConfigureInstalledArtifacts
+Source: "..\extension\dist\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\scripts\*"; DestDir: "{app}\scripts"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKLM; Subkey: "SOFTWARE\Google\Chrome\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\manifests\nmh-chromium.json"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\manifests\nmh-chromium.json"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\manifests\nmh-chromium.json"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\Chromium\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\manifests\nmh-chromium.json"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "SOFTWARE\Mozilla\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\manifests\nmh-mozilla.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Google\Chrome\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
+Root: HKLM; Subkey: "SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
+Root: HKLM; Subkey: "SOFTWARE\Chromium\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
+Root: HKLM; Subkey: "SOFTWARE\Mozilla\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-mozilla.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Deadbolt\Integrity"; Flags: uninsdeletekey
 
 [Run]
 Filename: "sc.exe"; Parameters: "create BlockerSvc binPath= ""\""{app}\blocker-svc.exe\"""" start= auto DisplayName= ""Deadbolt Blocker Service"" obj= ""LocalSystem"""; Flags: runhidden waituntilterminated
+Filename: "sc.exe"; Parameters: "config BlockerSvc binPath= ""\""{app}\blocker-svc.exe\"""" start= auto DisplayName= ""Deadbolt Blocker Service"" obj= ""LocalSystem"""; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "create BlockerWatchdog binPath= ""\""{app}\blocker-watchdog.exe\"""" start= auto DisplayName= ""Deadbolt Watchdog Service"" obj= ""LocalSystem"""; Flags: runhidden waituntilterminated
+Filename: "sc.exe"; Parameters: "config BlockerWatchdog binPath= ""\""{app}\blocker-watchdog.exe\"""" start= auto DisplayName= ""Deadbolt Watchdog Service"" obj= ""LocalSystem"""; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "start BlockerSvc"; Flags: runhidden waituntilterminated
 Filename: "sc.exe"; Parameters: "start BlockerWatchdog"; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch Deadbolt"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "sc.exe"; Parameters: "stop BlockerWatchdog"; Flags: runhidden waituntilterminated; RunOnceId: "StopWatchdog"
 Filename: "sc.exe"; Parameters: "stop BlockerSvc"; Flags: runhidden waituntilterminated; RunOnceId: "StopSvc"
+Filename: "taskkill.exe"; Parameters: "/F /IM blocker-watchdog.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillWatchdog"
+Filename: "taskkill.exe"; Parameters: "/F /IM blocker-svc.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillSvc"
+Filename: "taskkill.exe"; Parameters: "/F /IM blocker-nmh.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillNmh"
+Filename: "taskkill.exe"; Parameters: "/F /IM blocker-ui.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillUi"
 Filename: "sc.exe"; Parameters: "delete BlockerWatchdog"; Flags: runhidden waituntilterminated; RunOnceId: "DelWatchdog"
 Filename: "sc.exe"; Parameters: "delete BlockerSvc"; Flags: runhidden waituntilterminated; RunOnceId: "DelSvc"
 
 [Code]
+function ChromiumManifestInstalled: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\nmh-chromium.json'));
+end;
+
 procedure RewriteManifestPath(const ManifestPath, NmhExePath: string);
 var
-  Content: AnsiString;
-  EscapedPath: string;
+  RawContent: AnsiString;
+  Content, EscapedPath: string;
 begin
-  if LoadStringFromFile(ManifestPath, Content) then
+  if LoadStringFromFile(ManifestPath, RawContent) then
   begin
+    Content := String(RawContent);
     EscapedPath := NmhExePath;
     StringChangeEx(EscapedPath, '\', '\\', True);
     StringChangeEx(Content, 'C:\\Program Files\\Blocker\\blocker-nmh.exe', EscapedPath, True);
-    SaveStringToFile(ManifestPath, Content, False);
+    SaveStringToFile(ManifestPath, AnsiString(Content), False);
   end;
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+function BuildFileUrl(const FilePath: string): string;
+var
+  S: string;
+begin
+  S := FilePath;
+  StringChangeEx(S, '\', '/', True);
+  StringChangeEx(S, '%', '%25', True);
+  StringChangeEx(S, ' ', '%20', True);
+  Result := 'file:///' + S;
+end;
+
+procedure DeployZenPoliciesForDir(const ZenDir, InstallUrl: string);
+var
+  DistDir, PolicyFile, JsonText: string;
+  ResultCode: Integer;
+begin
+  if not DirExists(ZenDir) then
+    Exit;
+
+  DistDir := AddBackslash(ZenDir) + 'distribution';
+  if ForceDirectories(DistDir) then
+  begin
+    PolicyFile := AddBackslash(DistDir) + 'policies.json';
+    if FileExists(PolicyFile) then
+      Exec('attrib.exe', '-R "' + PolicyFile + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+    JsonText :=
+      '{' + #13#10 +
+      '  "policies": {' + #13#10 +
+      '    "ExtensionSettings": {' + #13#10 +
+      '      "{#GeckoPolicyExtId}": {' + #13#10 +
+      '        "installation_mode": "force_installed",' + #13#10 +
+      '        "install_url": "' + InstallUrl + '"' + #13#10 +
+      '      }' + #13#10 +
+      '    }' + #13#10 +
+      '  }' + #13#10 +
+      '}' + #13#10;
+    SaveStringToFile(PolicyFile, AnsiString(JsonText), False);
+  end;
+end;
+
+procedure DeployZenPolicies(const AppDir: string);
+var
+  InstallUrl: string;
+begin
+  InstallUrl := BuildFileUrl(AddBackslash(AppDir) + 'deadbolt.xpi');
+  DeployZenPoliciesForDir(ExpandConstant('{autopf}\Zen Browser'), InstallUrl);
+  DeployZenPoliciesForDir(ExpandConstant('{localappdata}\Zen Browser'), InstallUrl);
+  DeployZenPoliciesForDir(ExpandConstant('{localappdata}\Programs\Zen Browser'), InstallUrl);
+end;
+
+procedure RemoveZenPoliciesForDir(const ZenDir: string);
+var
+  PolicyFile: string;
+  ResultCode: Integer;
+begin
+  PolicyFile := AddBackslash(ZenDir) + 'distribution\policies.json';
+  if FileExists(PolicyFile) then
+  begin
+    Exec('attrib.exe', '-R "' + PolicyFile + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    DeleteFile(PolicyFile);
+  end;
+end;
+
+procedure RemoveZenPolicies;
+begin
+  RemoveZenPoliciesForDir(ExpandConstant('{autopf}\Zen Browser'));
+  RemoveZenPoliciesForDir(ExpandConstant('{localappdata}\Zen Browser'));
+  RemoveZenPoliciesForDir(ExpandConstant('{localappdata}\Programs\Zen Browser'));
+end;
+
+procedure ConfigureInstalledArtifacts;
 var
   AppDir, NmhPath, SvcHash, WdHash, NmhHash: string;
 begin
-  if CurStep = ssPostInstall then
+  AppDir := ExpandConstant('{app}');
+  NmhPath := AddBackslash(AppDir) + 'blocker-nmh.exe';
+
+  RewriteManifestPath(AddBackslash(AppDir) + 'nmh-chromium.json', NmhPath);
+  RewriteManifestPath(AddBackslash(AppDir) + 'nmh-mozilla.json', NmhPath);
+
+  SvcHash := Lowercase(GetSHA256OfFile(AddBackslash(AppDir) + 'blocker-svc.exe'));
+  WdHash  := Lowercase(GetSHA256OfFile(AddBackslash(AppDir) + 'blocker-watchdog.exe'));
+  NmhHash := Lowercase(GetSHA256OfFile(NmhPath));
+
+  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Deadbolt\Integrity', 'SvcSha256', SvcHash);
+  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Deadbolt\Integrity', 'WatchdogSha256', WdHash);
+  RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Deadbolt\Integrity', 'NmhSha256', NmhHash);
+
+  DeployZenPolicies(AppDir);
+end;
+
+procedure StopExistingServicesForUpgrade;
+var
+  ResultCode: Integer;
+begin
+  Exec('sc.exe', 'stop BlockerWatchdog', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('sc.exe', 'stop BlockerSvc', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(800);
+  Exec('taskkill.exe', '/F /IM blocker-watchdog.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM blocker-svc.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM blocker-nmh.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM blocker-ui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM blocker-ctl.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  // Stop running services and lingering blocker-* processes before file-lock checks and upgrades
+  // while preserving C:\ProgramData\Blocker\state.json
+  StopExistingServicesForUpgrade;
+  Result := '';
+end;
+
+function IsDeadboltLockActive: Boolean;
+var
+  AppDir, CtlPath, OutDir, OutFile: string;
+  ResultCode: Integer;
+  RawContent: AnsiString;
+  StatusJson: string;
+begin
+  Result := False;
+  AppDir := ExtractFileDir(ExpandConstant('{uninstallexe}'));
+  CtlPath := AddBackslash(AppDir) + 'blocker-ctl.exe';
+  if not FileExists(CtlPath) then
+    Exit;
+
+  OutDir := GetEnv('TEMP');
+  if (OutDir = '') or (not DirExists(OutDir)) then
+    OutDir := AppDir;
+  OutFile := AddBackslash(OutDir) + 'deadbolt-uninstall-status.json';
+  if FileExists(OutFile) then
+    DeleteFile(OutFile);
+
+  if Exec('cmd.exe', '/C ""' + CtlPath + '" status --json > "' + OutFile + '" 2>NUL"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
-    AppDir := ExpandConstant('{app}');
-    NmhPath := AppDir + '\blocker-nmh.exe';
+    if (ResultCode = 0) and FileExists(OutFile) and LoadStringFromFile(OutFile, RawContent) then
+    begin
+      StatusJson := Lowercase(String(RawContent));
+      if (Pos('"locked": true', StatusJson) > 0) or (Pos('"locked":true', StatusJson) > 0) then
+        Result := True;
+    end;
+  end;
 
-    RewriteManifestPath(AppDir + '\manifests\nmh-chromium.json', NmhPath);
-    RewriteManifestPath(AppDir + '\manifests\nmh-mozilla.json', NmhPath);
+  if FileExists(OutFile) then
+    DeleteFile(OutFile);
+end;
 
-    SvcHash := Lowercase(GetSHA256OfFile(AppDir + '\blocker-svc.exe'));
-    WdHash  := Lowercase(GetSHA256OfFile(AppDir + '\blocker-watchdog.exe'));
-    NmhHash := Lowercase(GetSHA256OfFile(NmhPath));
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  if IsDeadboltLockActive then
+  begin
+    if not UninstallSilent then
+      MsgBox(
+        'Deadbolt cannot be uninstalled while a lock is currently active.' + #13#10#13#10 +
+        'Wait for the active lock to expire or complete its unlock challenge before uninstalling.',
+        mbError,
+        MB_OK
+      );
+    Result := False;
+  end;
+end;
 
-    RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Deadbolt\Integrity', 'SvcSha256', SvcHash);
-    RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Deadbolt\Integrity', 'WatchdogSha256', WdHash);
-    RegWriteStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Deadbolt\Integrity', 'NmhSha256', NmhHash);
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveZenPolicies;
   end;
 end;
