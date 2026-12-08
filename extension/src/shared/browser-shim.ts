@@ -47,3 +47,39 @@ export function storageSet(items: Record<string, unknown>): Promise<void> {
     }
   });
 }
+
+export function sendRuntimeMessage<T = unknown>(msg: unknown): Promise<T | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: T | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    try {
+      if (typeof browser !== "undefined") {
+        Promise.resolve((api.runtime.sendMessage as unknown as (m: unknown) => Promise<T>)(msg))
+          .then((res) => finish((res as T) ?? null))
+          .catch(() => finish(null));
+      } else {
+        const maybePromise = (
+          api.runtime.sendMessage as unknown as (
+            m: unknown,
+            cb?: (res: T) => void
+          ) => Promise<T> | void
+        )(msg, (res) => {
+          void api.runtime?.lastError;
+          finish((res as T) ?? null);
+        });
+        if (maybePromise && typeof (maybePromise as Promise<T>).then === "function") {
+          (maybePromise as Promise<T>)
+            .then((res) => finish((res as T) ?? null))
+            .catch(() => finish(null));
+        }
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}

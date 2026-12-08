@@ -11,12 +11,19 @@ export interface YoutubeRule {
   block_live?: boolean;
 }
 
+export interface WebsiteRule {
+  mode: BlockMode;
+  domains: string[];
+}
+
 export interface EffectiveRule {
   locked: boolean;
   restricts_browsers?: boolean;
   blocked_exes: string[];
   blocked_window_titles: string[];
   youtube?: YoutubeRule | null;
+  websites?: WebsiteRule | null;
+  block_pip?: boolean;
   remaining_monotonic_secs?: number;
   locked_until_utc?: string | null;
 }
@@ -29,6 +36,26 @@ export function isRuleLocked(rule: EffectiveRule | null | undefined): boolean {
   return (rule.remaining_monotonic_secs ?? 0) > 0;
 }
 
+export type BlockProfileLockType = "timer" | "schedule" | "allowance" | "routine";
+export type RoutinePhase = "work" | "break";
+
+export interface BlockProfileSummary {
+  id: string;
+  name: string;
+  enabled: boolean;
+  lock_type: BlockProfileLockType;
+  locked: boolean;
+  actively_blocking: boolean;
+  remaining_secs: number;
+  allowance_remaining_secs?: number;
+  allowance_daily_budget_secs?: number;
+  routine_phase?: RoutinePhase;
+  routine_remaining_cycles?: number;
+  routine_phase_remaining_secs?: number;
+}
+
+export type NmCommandAction = "start_block" | "start_quick_lock" | "request_sync";
+
 export type HbServerMessage =
   | {
       type: "ping";
@@ -40,6 +67,19 @@ export type HbServerMessage =
       rules_version: number;
       rules: EffectiveRule | null;
       session_secret?: string;
+      profiles?: BlockProfileSummary[];
+      allowance_remaining_secs?: number;
+      routine_phase?: RoutinePhase;
+      routine_phase_remaining_secs?: number;
+      routine_remaining_cycles?: number;
+    }
+  | {
+      type: "command_result";
+      request_id?: string;
+      action: NmCommandAction;
+      ok: boolean;
+      message: string;
+      rules_version?: number;
     };
 
 export type HbClientMessage =
@@ -55,6 +95,27 @@ export type HbClientMessage =
       rules_version: number;
       hmac: string;
       youtube_active?: boolean;
+      active_hosts?: string[];
+    }
+  | {
+      type: "start_block";
+      block_id: string;
+      duration_secs?: number;
+      request_id?: string;
+    }
+  | {
+      type: "start_quick_lock";
+      duration_secs: number;
+      name?: string;
+      domains?: string[];
+      block_shorts?: boolean;
+      block_home_feed?: boolean;
+      block_pip?: boolean;
+      request_id?: string;
+    }
+  | {
+      type: "request_sync";
+      request_id?: string;
     };
 
 export type YoutubePageType =
@@ -311,6 +372,75 @@ export const BLOCKED_BROWSER_ADMIN_URLS = [
   "edge://policy",
   "brave://policy",
 ];
+
+export function normalizeDomain(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (s.startsWith("https://")) s = s.slice(8);
+  else if (s.startsWith("http://")) s = s.slice(7);
+  const slash = s.indexOf("/");
+  if (slash !== -1) s = s.slice(0, slash);
+  const query = s.indexOf("?");
+  if (query !== -1) s = s.slice(0, query);
+  const hash = s.indexOf("#");
+  if (hash !== -1) s = s.slice(0, hash);
+  const colon = s.indexOf(":");
+  if (colon !== -1) s = s.slice(0, colon);
+  while (s.startsWith("*.")) s = s.slice(2);
+  if (s.startsWith("www.")) s = s.slice(4);
+  s = s.replace(/^\.+|\.+$/g, "");
+  if (!s || (!s.includes(".") && s !== "localhost") || !/^[a-z0-9.-]+$/.test(s)) {
+    return null;
+  }
+  return s;
+}
+
+export function hostMatchesDomain(host: string, domain: string): boolean {
+  const h = host.trim().toLowerCase().replace(/\.+$/g, "");
+  const d = domain.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!h || !d) return false;
+  return h === d || h.endsWith(`.${d}`);
+}
+
+export function evaluateWebsiteAccess(
+  rule: WebsiteRule | null | undefined,
+  rawUrl: string
+): FilterDecision {
+  if (!rule) {
+    return { action: "allow", reason: "no website rule active" };
+  }
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return { action: "allow", reason: "non-url" };
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    return { action: "allow", reason: "non-http url" };
+  }
+  const host = u.hostname.toLowerCase().replace(/\.+$/g, "");
+  const domains = (rule.domains ?? [])
+    .map((d) => normalizeDomain(d) ?? d.trim().toLowerCase())
+    .filter((d) => d.length > 0);
+  const matched = domains.find((d) => hostMatchesDomain(host, d));
+
+  if (rule.mode === "allowlist") {
+    if (matched) {
+      return { action: "allow", reason: `website ${host} matches allowed ${matched}` };
+    }
+    return { action: "block", reason: `website ${host} is not in allowlist` };
+  } else {
+    if (matched) {
+      return { action: "block", reason: `website ${host} is blocked (${matched})` };
+    }
+    return { action: "allow", reason: `website ${host} not in blocklist` };
+  }
+}
+
+export function isPipBlockActive(rule: EffectiveRule | null | undefined): boolean {
+  return isRuleLocked(rule) && Boolean(rule?.block_pip);
+}
 
 export function isRestrictedSettingsUrl(url: string | undefined): boolean {
   if (!url) return false;
