@@ -1,0 +1,1003 @@
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use shared::clock::{ClockSource, LockClockTracker};
+use shared::hmac_auth::{generate_random_text_challenge, verify_passcode};
+use shared::os::DataProtector;
+pub use shared::pipe::{AcceptOutcome, PipeSecurityDescriptor, WinPipeStream, PIPE_DACL_SDDL};
+use shared::protocol::{
+    read_frame, write_frame, AdminRequest, AdminResponse, HbClientMessage, HbServerMessage,
+    ServiceStatus, UnlockChallengeInfo,
+};
+use shared::schema::{
+    validate_rule_transition, BlockProfile, EffectiveRule, LockType, PersistedState, StateStore,
+    UnlockMethod,
+};
+
+use crate::heartbeat::{query_pipe_client_pid, HeartbeatCoordinator, PipeClientVerifier};
+
+const PASSCODE_FAIL_BACKOFF_MS: u64 = 3_000;
+
+/// Manages single-use RandomText challenges, salted Passcode verification with 3s failure
+/// backoff, and monotonic Cooldown timers per block ID.
+#[derive(Debug, Default)]
+pub struct UnlockCoordinator {
+    random_text_challenges: HashMap<String, String>,
+    cooldown_started_ms: HashMap<String, u64>,
+    last_passcode_fail_ms: HashMap<String, u64>,
+}
+
+impl UnlockCoordinator {
+    pub fn request_challenge(
+        &mut self,
+        block: &BlockProfile,
+        now_mono_ms: u64,
+    ) -> Result<UnlockChallengeInfo, String> {
+        match &block.unlock_method {
+            UnlockMethod::Unbreakable => {
+                Err("block is Unbreakable and cannot be unlocked early".to_string())
+            }
+            UnlockMethod::RandomText { char_count } => {
+                let prompt = generate_random_text_challenge(*char_count);
+                self.random_text_challenges
+                    .insert(block.id.clone(), prompt.clone());
+                Ok(UnlockChallengeInfo::RandomText { prompt })
+            }
+            UnlockMethod::Passcode { .. } => Ok(UnlockChallengeInfo::Passcode),
+            UnlockMethod::Cooldown { wait_secs } => {
+                let start = *self
+                    .cooldown_started_ms
+                    .entry(block.id.clone())
+                    .or_insert(now_mono_ms);
+                let elapsed_secs = now_mono_ms.saturating_sub(start) / 1000;
+                let remaining_secs = wait_secs.saturating_sub(elapsed_secs);
+                Ok(UnlockChallengeInfo::Cooldown {
+                    wait_secs: *wait_secs,
+                    remaining_secs,
+                })
+            }
+        }
+    }
+
+    pub fn verify_and_consume(
+        &mut self,
+        block: &BlockProfile,
+        response: &str,
+        now_mono_ms: u64,
+    ) -> Result<(), String> {
+        match &block.unlock_method {
+            UnlockMethod::Unbreakable => {
+                Err("block is Unbreakable and cannot be unlocked early".to_string())
+            }
+            UnlockMethod::RandomText { .. } => {
+                let Some(expected) = self.random_text_challenges.remove(&block.id) else {
+                    return Err(
+                        "no active RandomText challenge; call RequestUnlockChallenge first"
+                            .to_string(),
+                    );
+                };
+                if response == expected {
+                    Ok(())
+                } else {
+                    Err("RandomText challenge mismatch; request a new challenge".to_string())
+                }
+            }
+            UnlockMethod::Passcode {
+                salt_hex,
+                hash_hex,
+            } => {
+                if let Some(&last_fail) = self.last_passcode_fail_ms.get(&block.id) {
+                    let elapsed = now_mono_ms.saturating_sub(last_fail);
+                    if elapsed < PASSCODE_FAIL_BACKOFF_MS {
+                        let wait_rem = PASSCODE_FAIL_BACKOFF_MS - elapsed;
+                        return Err(format!(
+                            "passcode backoff active; wait {}ms before retrying",
+                            wait_rem
+                        ));
+                    }
+                }
+                if verify_passcode(salt_hex, hash_hex, response) {
+                    self.last_passcode_fail_ms.remove(&block.id);
+                    Ok(())
+                } else {
+                    self.last_passcode_fail_ms
+                        .insert(block.id.clone(), now_mono_ms);
+                    Err("incorrect passcode (3s backoff started)".to_string())
+                }
+            }
+            UnlockMethod::Cooldown { wait_secs } => {
+                let Some(&start) = self.cooldown_started_ms.get(&block.id) else {
+                    return Err(
+                        "cooldown timer not started; call RequestUnlockChallenge first".to_string(),
+                    );
+                };
+                let elapsed_secs = now_mono_ms.saturating_sub(start) / 1000;
+                if elapsed_secs < *wait_secs {
+                    return Err(format!(
+                        "cooldown active: {}s remaining",
+                        wait_secs - elapsed_secs
+                    ));
+                }
+                self.cooldown_started_ms.remove(&block.id);
+                Ok(())
+            }
+        }
+    }
+}
+
+pub struct SharedServiceState<P: DataProtector> {
+    pub state: PersistedState,
+    pub store: StateStore<P>,
+    pub heartbeat: HeartbeatCoordinator,
+    pub hb_writers: HashMap<u32, mpsc::Sender<HbServerMessage>>,
+    pub unlocks: UnlockCoordinator,
+}
+
+impl<P: DataProtector> SharedServiceState<P> {
+    pub fn effective_rule(&self, trusted_utc: DateTime<Utc>) -> EffectiveRule {
+        EffectiveRule::compute_union(
+            &self.state.blocks,
+            trusted_utc,
+            self.state.fail_closed_tamper,
+        )
+    }
+
+    pub fn to_status(&self, now_mono_ms: u64, trusted_utc: DateTime<Utc>) -> ServiceStatus {
+        let effective_rule = self.effective_rule(trusted_utc);
+        let any_locked = self.state.fail_closed_tamper
+            || self
+                .state
+                .blocks
+                .iter()
+                .any(|b| b.is_locked_at(trusted_utc));
+        ServiceStatus {
+            rules_version: self.state.rules_version,
+            locked: any_locked || effective_rule.is_locked(),
+            wall_clock_tampered: self.state.wall_clock_tampered,
+            fail_closed_tamper: self.state.fail_closed_tamper,
+            blocks: self.state.blocks.clone(),
+            effective_rule,
+            browser_heartbeats: self.heartbeat.heartbeat_statuses(now_mono_ms),
+        }
+    }
+
+    pub fn broadcast_sync(&self, trusted_utc: DateTime<Utc>) {
+        let msg = HbServerMessage::Sync {
+            rules_version: self.state.rules_version,
+            rules: Some(self.effective_rule(trusted_utc)),
+            session_secret: None,
+        };
+        for tx in self.hb_writers.values() {
+            let _ = tx.send(msg.clone());
+        }
+    }
+
+    pub fn apply_clock_tick(
+        &mut self,
+        clock: &dyn ClockSource,
+        tracker: &mut LockClockTracker,
+        try_sntp: bool,
+        active_allowance_ids: &HashSet<String>,
+    ) {
+        let tick_out =
+            tracker.tick_with_activity(&mut self.state, clock, try_sntp, active_allowance_ids);
+        let notify = tick_out.lock_expired || tick_out.effective_changed;
+        if notify {
+            self.state.rules_version += 1;
+        }
+        if tick_out.should_checkpoint {
+            let _ = self.store.save(&self.state);
+        }
+        if notify {
+            self.broadcast_sync(tracker.trusted_utc());
+        }
+    }
+
+    pub fn handle_admin_request(
+        &mut self,
+        req: AdminRequest,
+        clock: &dyn ClockSource,
+        tracker: &mut LockClockTracker,
+    ) -> AdminResponse {
+        // Always tick clock before evaluating or returning status
+        let empty = HashSet::new();
+        self.apply_clock_tick(clock, tracker, false, &empty);
+        let now_mono = clock.monotonic_ms();
+        let trusted_utc = tracker.trusted_utc();
+
+        match req {
+            AdminRequest::GetStatus => AdminResponse::Status {
+                status: self.to_status(now_mono, trusted_utc),
+            },
+            AdminRequest::UpsertBlock { block } => {
+                if self.state.fail_closed_tamper {
+                    return AdminResponse::Error {
+                        message: "service is in fail-closed tamper state".to_string(),
+                    };
+                }
+                if block.id.trim().is_empty() {
+                    return AdminResponse::Error {
+                        message: "block.id must not be empty".to_string(),
+                    };
+                }
+                let existing_idx = self.state.blocks.iter().position(|b| b.id == block.id);
+                let existing = existing_idx.map(|i| &self.state.blocks[i]);
+                if let Err(e) = validate_rule_transition(existing, &block, trusted_utc) {
+                    return AdminResponse::Error {
+                        message: e.to_string(),
+                    };
+                }
+                if let Some(idx) = existing_idx {
+                    self.state.blocks[idx] = block;
+                } else {
+                    self.state.blocks.push(block);
+                }
+                self.state.rules_version += 1;
+                self.state.last_checkpoint_utc = trusted_utc;
+                self.state.last_checkpoint_monotonic_ms = now_mono;
+                if let Err(e) = self.store.save(&self.state) {
+                    return AdminResponse::Error {
+                        message: format!("failed to persist state: {e}"),
+                    };
+                }
+                self.broadcast_sync(trusted_utc);
+                AdminResponse::Ok {
+                    message: "block applied".to_string(),
+                    status: self.to_status(now_mono, trusted_utc),
+                }
+            }
+            AdminRequest::DeleteBlock { block_id } => {
+                if self.state.fail_closed_tamper {
+                    return AdminResponse::Error {
+                        message: "service is in fail-closed tamper state".to_string(),
+                    };
+                }
+                let Some(idx) = self.state.blocks.iter().position(|b| b.id == block_id) else {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' not found"),
+                    };
+                };
+                if self.state.blocks[idx].is_locked_at(trusted_utc) {
+                    return AdminResponse::Error {
+                        message: format!(
+                            "cannot delete locked block '{block_id}'; unlock it first"
+                        ),
+                    };
+                }
+                self.state.blocks.remove(idx);
+                self.state.rules_version += 1;
+                self.state.last_checkpoint_utc = trusted_utc;
+                self.state.last_checkpoint_monotonic_ms = now_mono;
+                if let Err(e) = self.store.save(&self.state) {
+                    return AdminResponse::Error {
+                        message: format!("failed to persist state: {e}"),
+                    };
+                }
+                self.broadcast_sync(trusted_utc);
+                AdminResponse::Ok {
+                    message: format!("deleted block '{block_id}'"),
+                    status: self.to_status(now_mono, trusted_utc),
+                }
+            }
+            AdminRequest::ExtendBlock {
+                block_id,
+                add_seconds,
+            } => {
+                if add_seconds == 0 {
+                    return AdminResponse::Error {
+                        message: "add_seconds must be > 0".to_string(),
+                    };
+                }
+                let Some(block) = self.state.blocks.iter_mut().find(|b| b.id == block_id) else {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' not found"),
+                    };
+                };
+                if !block.is_locked_at(trusted_utc) {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' is not currently locked"),
+                    };
+                }
+                match &mut block.lock_type {
+                    LockType::Timer {
+                        remaining_monotonic_secs,
+                    } => {
+                        *remaining_monotonic_secs =
+                            remaining_monotonic_secs.saturating_add(add_seconds);
+                    }
+                    LockType::Schedule { lock_end_utc, .. } => {
+                        *lock_end_utc += chrono::Duration::seconds(add_seconds as i64);
+                    }
+                    LockType::Routine {
+                        phase_remaining_secs,
+                        ..
+                    } => {
+                        *phase_remaining_secs = phase_remaining_secs.saturating_add(add_seconds);
+                    }
+                    LockType::Allowance { .. } => {
+                        return AdminResponse::Error {
+                            message: "allowance blocks cannot be extended by seconds".to_string(),
+                        };
+                    }
+                }
+                self.state.rules_version += 1;
+                self.state.last_checkpoint_utc = trusted_utc;
+                self.state.last_checkpoint_monotonic_ms = now_mono;
+                if let Err(e) = self.store.save(&self.state) {
+                    return AdminResponse::Error {
+                        message: format!("failed to persist extended lock: {e}"),
+                    };
+                }
+                self.broadcast_sync(trusted_utc);
+                AdminResponse::Ok {
+                    message: format!("extended block '{block_id}' by {add_seconds}s"),
+                    status: self.to_status(now_mono, trusted_utc),
+                }
+            }
+            AdminRequest::RequestUnlockChallenge { block_id } => {
+                let Some(block) = self.state.blocks.iter().find(|b| b.id == block_id) else {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' not found"),
+                    };
+                };
+                if !block.is_locked_at(trusted_utc) {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' is not currently locked"),
+                    };
+                }
+                match self.unlocks.request_challenge(block, now_mono) {
+                    Ok(challenge) => AdminResponse::UnlockChallenge {
+                        block_id,
+                        challenge,
+                    },
+                    Err(message) => AdminResponse::Error { message },
+                }
+            }
+            AdminRequest::SubmitUnlockChallenge { block_id, response } => {
+                let Some(idx) = self.state.blocks.iter().position(|b| b.id == block_id) else {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' not found"),
+                    };
+                };
+                if !self.state.blocks[idx].is_locked_at(trusted_utc) {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' is not currently locked"),
+                    };
+                }
+                if let Err(message) =
+                    self.unlocks
+                        .verify_and_consume(&self.state.blocks[idx], &response, now_mono)
+                {
+                    return AdminResponse::Error { message };
+                }
+                self.state.blocks[idx].mark_unlocked();
+                self.state.rules_version += 1;
+                self.state.last_checkpoint_utc = trusted_utc;
+                self.state.last_checkpoint_monotonic_ms = now_mono;
+                if let Err(e) = self.store.save(&self.state) {
+                    return AdminResponse::Error {
+                        message: format!("failed to persist unlock state: {e}"),
+                    };
+                }
+                self.broadcast_sync(trusted_utc);
+                AdminResponse::Ok {
+                    message: format!("unlocked block '{block_id}'"),
+                    status: self.to_status(now_mono, trusted_utc),
+                }
+            }
+        }
+    }
+}
+
+/// Runs the `\\.\pipe\BlockerAdmin` server loop until `stop_flag` is set.
+pub fn run_admin_pipe_server<P: DataProtector + 'static>(
+    pipe_name: &str,
+    shared: Arc<Mutex<(SharedServiceState<P>, LockClockTracker)>>,
+    clock: Arc<dyn ClockSource>,
+    stop_flag: Arc<AtomicBool>,
+) -> io::Result<()> {
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut stream = WinPipeStream::create_server(pipe_name)?;
+        match stream.accept_until(&stop_flag) {
+            Ok(AcceptOutcome::Connected) => {}
+            Ok(AcceptOutcome::Stopped) => break,
+            Err(e) => {
+                eprintln!("[BlockerAdmin] ConnectNamedPipe error: {e}");
+                continue;
+            }
+        }
+        let shared_ref = Arc::clone(&shared);
+        let clock_ref = Arc::clone(&clock);
+        std::thread::spawn(move || {
+            match read_frame::<_, AdminRequest>(&mut stream) {
+                Ok(req) => {
+                    let resp = {
+                        let mut guard = shared_ref.lock().unwrap();
+                        let (ref mut svc_state, ref mut tracker) = *guard;
+                        svc_state.handle_admin_request(req, clock_ref.as_ref(), tracker)
+                    };
+                    if let Err(e) = write_frame(&mut stream, &resp) {
+                        eprintln!("[BlockerAdmin] write_frame error: {e}");
+                    } else {
+                        stream.flush_buffers();
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[BlockerAdmin] read_frame/JSON error: {e}");
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Runs the `\\.\pipe\BlockerHB` server loop until `stop_flag` is set, verifying pipe clients
+/// (`blocker-nmh.exe`) by canonical executable path (and SHA-256 in release builds).
+/// Uses a single-threaded `PeekNamedPipe` polling loop per connection so `Ping`/`Sync` writes
+/// never block behind pending `ReadFile` calls.
+pub fn run_heartbeat_pipe_server<P: DataProtector + 'static>(
+    pipe_name: &str,
+    shared: Arc<Mutex<(SharedServiceState<P>, LockClockTracker)>>,
+    clock: Arc<dyn ClockSource>,
+    verifier: Arc<dyn PipeClientVerifier>,
+    stop_flag: Arc<AtomicBool>,
+) -> io::Result<()> {
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut stream = WinPipeStream::create_server(pipe_name)?;
+        match stream.accept_until(&stop_flag) {
+            Ok(AcceptOutcome::Connected) => {}
+            Ok(AcceptOutcome::Stopped) => break,
+            Err(e) => {
+                crate::heartbeat::log_hb_debug(&format!(
+                    "[BlockerHB] ConnectNamedPipe error: {e}"
+                ));
+                continue;
+            }
+        }
+
+        let Some(client_pid) = query_pipe_client_pid(stream.raw_handle()) else {
+            crate::heartbeat::log_hb_debug("[BlockerHB] GetNamedPipeClientProcessId failed");
+            continue;
+        };
+        if let Err(reason) = verifier.verify_client_pid(client_pid) {
+            crate::heartbeat::log_hb_debug(&format!(
+                "[BlockerHB] rejected pipe client pid={client_pid}: {reason}"
+            ));
+            continue;
+        }
+
+        let shared_ref = Arc::clone(&shared);
+        let clock_ref = Arc::clone(&clock);
+        let conn_stop = Arc::clone(&stop_flag);
+        let (tx, rx) = mpsc::channel::<HbServerMessage>();
+
+        std::thread::spawn(move || {
+            let mut bound_root_pid: Option<u32> = None;
+
+            while !conn_stop.load(Ordering::Acquire) {
+                // 1. Flush any outgoing Ping/Sync frames first (never blocked by ReadFile)
+                let mut write_failed = false;
+                while let Ok(msg) = rx.try_recv() {
+                    if let Err(e) = write_frame(&mut stream, &msg) {
+                        crate::heartbeat::log_hb_debug(&format!(
+                            "[BlockerHB] write_frame error (pid={:?}): {e}",
+                            bound_root_pid
+                        ));
+                        write_failed = true;
+                        break;
+                    }
+                }
+                if write_failed {
+                    break;
+                }
+
+                // 2. Poll pipe non-blockingly via PeekNamedPipe
+                match stream.peek_available() {
+                    Ok(avail) if avail >= 4 => match read_frame::<_, HbClientMessage>(&mut stream) {
+                        Ok(client_msg) => {
+                            let now_mono = clock_ref.monotonic_ms();
+                            let (root_pid, replies) = {
+                                let mut guard = shared_ref.lock().unwrap();
+                                let (ref mut svc_state, ref tracker) = *guard;
+                                let effective_rule = svc_state.effective_rule(tracker.trusted_utc());
+                                let rules_ver = svc_state.state.rules_version;
+                                let (pid, replies) = svc_state.heartbeat.on_client_message(
+                                    client_msg,
+                                    now_mono,
+                                    Some(&effective_rule),
+                                    rules_ver,
+                                );
+                                if pid != 0 {
+                                    svc_state.hb_writers.insert(pid, tx.clone());
+                                    bound_root_pid = Some(pid);
+                                }
+                                (pid, replies)
+                            };
+
+                            for reply in replies {
+                                if let Err(e) = write_frame(&mut stream, &reply) {
+                                    crate::heartbeat::log_hb_debug(&format!(
+                                        "[BlockerHB] reply write_frame error (pid={root_pid}): {e}"
+                                    ));
+                                    write_failed = true;
+                                    break;
+                                }
+                            }
+                            if write_failed {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            crate::heartbeat::log_hb_debug(&format!(
+                                "[BlockerHB] read_frame/JSON error (pid={:?}): {e}",
+                                bound_root_pid
+                            ));
+                            break;
+                        }
+                    },
+                    Ok(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        crate::heartbeat::log_hb_debug(&format!(
+                            "[BlockerHB] PeekNamedPipe disconnected (pid={:?}): {e}",
+                            bound_root_pid
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(pid) = bound_root_pid {
+                let mut guard = shared_ref.lock().unwrap();
+                guard.0.hb_writers.remove(&pid);
+                guard.0.heartbeat.on_disconnect(pid);
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::DateTime;
+    use std::time::Duration;
+
+    struct MockProtector;
+    impl DataProtector for MockProtector {
+        fn protect(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+        fn unprotect(&self, ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(ciphertext.to_vec())
+        }
+    }
+
+    struct FixedClock;
+    impl ClockSource for FixedClock {
+        fn monotonic_ms(&self) -> u64 {
+            50_000
+        }
+        fn wall_utc(&self) -> DateTime<Utc> {
+            Utc::now()
+        }
+        fn query_sntp(&self) -> Option<DateTime<Utc>> {
+            None
+        }
+    }
+
+    #[test]
+    fn pipe_sddl_parses_for_localsystem_admin_and_auth_users() {
+        assert!(PipeSecurityDescriptor::from_sddl(PIPE_DACL_SDDL).is_ok());
+        assert!(PipeSecurityDescriptor::from_sddl("INVALID_SDDL").is_err());
+    }
+
+    #[test]
+    fn admin_pipe_loopback_handles_three_sequential_requests_without_233() {
+        let dir = std::env::temp_dir().join(format!("deadbolt_pipe_test_{}", std::process::id()));
+        let pipe_name = format!(r"\\.\pipe\DeadboltAdminLoopbackTest_{}", std::process::id());
+
+        let clock: Arc<dyn ClockSource> = Arc::new(FixedClock);
+        let store = StateStore::new(dir.join("state.json"), dir.join("key.dpapi"), MockProtector);
+        let state = PersistedState {
+            rules_version: 7,
+            blocks: vec![],
+            last_checkpoint_utc: clock.wall_utc(),
+            last_checkpoint_monotonic_ms: 50_000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+        };
+        let tracker = LockClockTracker::new(clock.as_ref());
+        let shared = Arc::new(Mutex::new((
+            SharedServiceState {
+                state,
+                store,
+                heartbeat: HeartbeatCoordinator::new(),
+                hb_writers: HashMap::new(),
+                unlocks: UnlockCoordinator::default(),
+            },
+            tracker,
+        )));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let pipe_srv = pipe_name.clone();
+        let srv_handle = std::thread::spawn(move || {
+            run_admin_pipe_server(&pipe_srv, shared, clock, stop_srv).unwrap();
+        });
+
+        // Wait briefly for server pipe instance creation
+        std::thread::sleep(Duration::from_millis(100));
+
+        for i in 0..3 {
+            let mut client = WinPipeStream::connect_client(&pipe_name)
+                .unwrap_or_else(|e| panic!("attempt {i} connect failed: {e}"));
+            write_frame(&mut client, &AdminRequest::GetStatus)
+                .unwrap_or_else(|e| panic!("attempt {i} write failed: {e}"));
+            let resp: AdminResponse = read_frame(&mut client)
+                .unwrap_or_else(|e| panic!("attempt {i} read failed: {e}"));
+            match resp {
+                AdminResponse::Status { status } => assert_eq!(status.rules_version, 7),
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        srv_handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_expiry_increments_rules_version_and_broadcasts_sync() {
+        use std::sync::atomic::AtomicU64;
+
+        struct AdvanceClock {
+            mono_ms: AtomicU64,
+        }
+        impl ClockSource for AdvanceClock {
+            fn monotonic_ms(&self) -> u64 {
+                self.mono_ms.load(Ordering::SeqCst)
+            }
+            fn wall_utc(&self) -> chrono::DateTime<Utc> {
+                Utc::now()
+            }
+            fn query_sntp(&self) -> Option<chrono::DateTime<Utc>> {
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("deadbolt_expiry_sync_{}", std::process::id()));
+        let clock = AdvanceClock {
+            mono_ms: AtomicU64::new(10_000),
+        };
+        let store = StateStore::new(dir.join("state.json"), dir.join("key.dpapi"), MockProtector);
+        let block = BlockProfile {
+            id: "study".into(),
+            name: "Study".into(),
+            enabled: true,
+            rule: shared::schema::BlockRule::default(),
+            lock_type: LockType::Timer {
+                remaining_monotonic_secs: 5,
+            },
+            unlock_method: UnlockMethod::Unbreakable,
+        };
+        let state = PersistedState {
+            rules_version: 3,
+            blocks: vec![block],
+            last_checkpoint_utc: Utc::now(),
+            last_checkpoint_monotonic_ms: 10_000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+        };
+        let mut tracker = LockClockTracker::new(&clock);
+        let (tx, rx) = mpsc::channel();
+        let mut hb_writers = HashMap::new();
+        hb_writers.insert(4242, tx);
+
+        let mut svc_state = SharedServiceState {
+            state,
+            store,
+            heartbeat: HeartbeatCoordinator::new(),
+            hb_writers,
+            unlocks: UnlockCoordinator::default(),
+        };
+
+        // Advance 6 seconds so remaining_monotonic_secs hits 0
+        clock.mono_ms.store(16_000, Ordering::SeqCst);
+        svc_state.apply_clock_tick(&clock, &mut tracker, false, &HashSet::new());
+
+        assert_eq!(svc_state.state.rules_version, 4);
+        assert_eq!(
+            svc_state.state.blocks[0].lock_type,
+            LockType::Timer {
+                remaining_monotonic_secs: 0
+            }
+        );
+
+        let msg = rx.try_recv().expect("must broadcast sync on expiry");
+        match msg {
+            HbServerMessage::Sync {
+                rules_version,
+                rules,
+                ..
+            } => {
+                assert_eq!(rules_version, 4);
+                assert!(!rules.unwrap().is_locked());
+            }
+            other => panic!("expected Sync, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_side_unlock_challenges_enforce_random_text_passcode_backoff_cooldown_and_unbreakable() {
+        use shared::hmac_auth::hash_passcode;
+        use std::sync::atomic::AtomicU64;
+
+        struct TestClock(AtomicU64);
+        impl ClockSource for TestClock {
+            fn monotonic_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn wall_utc(&self) -> DateTime<Utc> {
+                Utc::now()
+            }
+            fn query_sntp(&self) -> Option<DateTime<Utc>> {
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("deadbolt_unlock_test_{}", std::process::id()));
+        let clock = TestClock(AtomicU64::new(10_000));
+        let store = StateStore::new(dir.join("state.json"), dir.join("key.dpapi"), MockProtector);
+        let salt = "0102030405060708";
+        let hash = hash_passcode(salt, "secret-123").unwrap();
+
+        let blocks = vec![
+            BlockProfile {
+                id: "unbreakable".into(),
+                name: "Unbreakable".into(),
+                enabled: true,
+                rule: Default::default(),
+                lock_type: LockType::Timer {
+                    remaining_monotonic_secs: 3600,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+            BlockProfile {
+                id: "rand".into(),
+                name: "RandomText".into(),
+                enabled: true,
+                rule: Default::default(),
+                lock_type: LockType::Timer {
+                    remaining_monotonic_secs: 3600,
+                },
+                unlock_method: UnlockMethod::RandomText { char_count: 16 },
+            },
+            BlockProfile {
+                id: "pass".into(),
+                name: "Passcode".into(),
+                enabled: true,
+                rule: Default::default(),
+                lock_type: LockType::Timer {
+                    remaining_monotonic_secs: 3600,
+                },
+                unlock_method: UnlockMethod::Passcode {
+                    salt_hex: salt.into(),
+                    hash_hex: hash,
+                },
+            },
+            BlockProfile {
+                id: "cool".into(),
+                name: "Cooldown".into(),
+                enabled: true,
+                rule: Default::default(),
+                lock_type: LockType::Timer {
+                    remaining_monotonic_secs: 3600,
+                },
+                unlock_method: UnlockMethod::Cooldown { wait_secs: 10 },
+            },
+        ];
+
+        let mut svc_state = SharedServiceState {
+            state: PersistedState {
+                rules_version: 1,
+                blocks,
+                last_checkpoint_utc: Utc::now(),
+                last_checkpoint_monotonic_ms: 10_000,
+                last_sntp_verified_utc: None,
+                wall_clock_tampered: false,
+                fail_closed_tamper: false,
+            },
+            store,
+            heartbeat: HeartbeatCoordinator::new(),
+            hb_writers: HashMap::new(),
+            unlocks: UnlockCoordinator::default(),
+        };
+        let mut tracker = LockClockTracker::new(&clock);
+
+        // 1. Unbreakable rejects all unlock attempts
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::RequestUnlockChallenge {
+                    block_id: "unbreakable".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Error { .. }
+        ));
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "unbreakable".into(),
+                    response: "".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Error { .. }
+        ));
+
+        // 2. RandomText generates single-use CSPRNG string; wrong answer consumes challenge
+        let prompt = match svc_state.handle_admin_request(
+            AdminRequest::RequestUnlockChallenge {
+                block_id: "rand".into(),
+            },
+            &clock,
+            &mut tracker,
+        ) {
+            AdminResponse::UnlockChallenge {
+                challenge: UnlockChallengeInfo::RandomText { prompt },
+                ..
+            } => {
+                assert_eq!(prompt.len(), 16);
+                prompt
+            }
+            other => panic!("expected RandomText challenge, got {other:?}"),
+        };
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "rand".into(),
+                    response: "wrong".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Error { .. }
+        ));
+        // Even the old prompt is rejected once consumed
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "rand".into(),
+                    response: prompt
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Error { .. }
+        ));
+        // New challenge + exact match unlocks
+        let prompt2 = match svc_state.handle_admin_request(
+            AdminRequest::RequestUnlockChallenge {
+                block_id: "rand".into(),
+            },
+            &clock,
+            &mut tracker,
+        ) {
+            AdminResponse::UnlockChallenge {
+                challenge: UnlockChallengeInfo::RandomText { prompt },
+                ..
+            } => prompt,
+            other => panic!("expected RandomText challenge, got {other:?}"),
+        };
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "rand".into(),
+                    response: prompt2
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Ok { .. }
+        ));
+        assert!(!svc_state.state.blocks[1].enabled);
+
+        // 3. Passcode enforces 3-second failure backoff
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "pass".into(),
+                    response: "bad-pass".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Error { .. }
+        ));
+        // 1s later even the right passcode is rejected due to 3s backoff
+        clock.0.store(11_000, Ordering::SeqCst);
+        let backoff_resp = svc_state.handle_admin_request(
+            AdminRequest::SubmitUnlockChallenge {
+                block_id: "pass".into(),
+                response: "secret-123".into(),
+            },
+            &clock,
+            &mut tracker,
+        );
+        assert!(matches!(backoff_resp, AdminResponse::Error { ref message } if message.contains("backoff")));
+        // 3.5s after failure -> right passcode succeeds
+        clock.0.store(13_500, Ordering::SeqCst);
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "pass".into(),
+                    response: "secret-123".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Ok { .. }
+        ));
+        assert!(!svc_state.state.blocks[2].enabled);
+
+        // 4. Cooldown enforces wait_secs monotonically
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::RequestUnlockChallenge {
+                    block_id: "cool".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::UnlockChallenge {
+                challenge: UnlockChallengeInfo::Cooldown {
+                    wait_secs: 10,
+                    remaining_secs: 10
+                },
+                ..
+            }
+        ));
+        clock.0.store(18_500, Ordering::SeqCst); // +5s
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "cool".into(),
+                    response: "".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Error { .. }
+        ));
+        clock.0.store(24_000, Ordering::SeqCst); // +10.5s total
+        assert!(matches!(
+            svc_state.handle_admin_request(
+                AdminRequest::SubmitUnlockChallenge {
+                    block_id: "cool".into(),
+                    response: "".into()
+                },
+                &clock,
+                &mut tracker
+            ),
+            AdminResponse::Ok { .. }
+        ));
+        assert!(!svc_state.state.blocks[3].enabled);
+
+        // Unbreakable block remains active & locked
+        assert!(svc_state.state.blocks[0].enabled);
+        assert!(svc_state.effective_rule(Utc::now()).is_locked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "com.blocker.host",
+  "description": "Deadbolt Native Messaging Host for Gecko browsers",
+  "path": "C:\\Program Files\\Blocker\\blocker-nmh.exe",
+  "type": "stdio",
+  "allowed_extensions": [
+    "blocker@local"
+  ]
+}

@@ -1,0 +1,503 @@
+// Runs in page MAIN world (native world:"MAIN" on MV3, <script> injection on MV2/Gecko).
+// Extracts canonical UC... channel IDs and @handles from YouTube SPA/player/DOM/API sources before playback.
+
+import { isValidChannelId, normalizeHandle } from "./shared/rules";
+import {
+  extractChannelIdFromUrl,
+  extractChannelInfo,
+  extractFromNavigateDetail,
+  extractHandleFromUrl,
+  extractVideoIdFromUrl,
+  type ExtractedChannelInfo,
+} from "./shared/yt-extractor";
+
+interface DeadboltChannelMsg {
+  source: "deadbolt-main";
+  event:
+    | "init"
+    | "api"
+    | "navigate-start"
+    | "navigate-finish"
+    | "page-data"
+    | "url-change"
+    | "dom-poll";
+  url: string;
+  videoId: string | null;
+  channelId: string | null;
+  handle: string | null;
+}
+
+type PlayerLike = HTMLElement & {
+  getPlayerResponse?: () => unknown;
+  getVideoData?: () => { video_id?: string; author?: string; ucid?: string } | null;
+};
+
+type FlexyLike = HTMLElement & {
+  playerData?: unknown;
+  data?: unknown;
+};
+
+(function initDeadboltMain() {
+  const w = window as unknown as Record<string, unknown>;
+  if (w.__deadboltMainActive) return;
+  w.__deadboltMainActive = true;
+
+  const videoChannelCache = new Map<
+    string,
+    { channelId: string | null; handle: string | null }
+  >();
+  let lastUrl = location.href;
+  let lastVideoId = extractVideoIdFromUrl(location.href);
+  let lastPostSignature = "";
+  let hasSpaNavigated = false;
+  let awaitingSpaFinish = false;
+  let pollTimers: number[] = [];
+
+  function cacheVideoChannel(
+    videoId: string | null,
+    channelId: string | null,
+    handle: string | null
+  ): void {
+    if (!videoId || (!channelId && !handle)) return;
+    const prev = videoChannelCache.get(videoId);
+    const mergedChannelId = channelId ?? prev?.channelId ?? null;
+    const mergedHandle = handle ?? prev?.handle ?? null;
+    videoChannelCache.set(videoId, {
+      channelId: mergedChannelId,
+      handle: mergedHandle,
+    });
+    if (videoChannelCache.size > 24) {
+      const oldestKey = videoChannelCache.keys().next().value;
+      if (oldestKey !== undefined) videoChannelCache.delete(oldestKey);
+    }
+  }
+
+  function clearPollTimers(): void {
+    for (const t of pollTimers) {
+      clearTimeout(t);
+    }
+    pollTimers = [];
+  }
+
+  function postInfo(
+    event: DeadboltChannelMsg["event"],
+    url: string,
+    videoId: string | null,
+    channelId: string | null,
+    handle: string | null,
+    forceEmit = false
+  ): void {
+    const sig = `${event}|${url}|${videoId ?? ""}|${channelId ?? ""}|${handle ?? ""}`;
+    if (!forceEmit && sig === lastPostSignature) {
+      return;
+    }
+    lastPostSignature = sig;
+    const msg: DeadboltChannelMsg = {
+      source: "deadbolt-main",
+      event,
+      url,
+      videoId,
+      channelId,
+      handle,
+    };
+    window.postMessage(msg, "*");
+  }
+
+  function verifyCandidate(
+    cand: ExtractedChannelInfo,
+    currentVideoId: string | null
+  ): { channelId: string | null; handle: string | null } | null {
+    if (currentVideoId && cand.videoId && cand.videoId !== currentVideoId) {
+      return null;
+    }
+    return { channelId: cand.channelId, handle: cand.handle };
+  }
+
+  function mergeInfo(
+    acc: { channelId: string | null; handle: string | null },
+    next: { channelId: string | null; handle: string | null } | null
+  ): void {
+    if (!next) return;
+    if (!acc.channelId && next.channelId) acc.channelId = next.channelId;
+    if (!acc.handle && next.handle) acc.handle = next.handle;
+  }
+
+  function resolveFromPlayerElements(
+    currentVideoId: string | null
+  ): { channelId: string | null; handle: string | null } {
+    const out = { channelId: null as string | null, handle: null as string | null };
+
+    for (const id of ["movie_player", "shorts-player"]) {
+      const player = document.getElementById(id) as PlayerLike | null;
+      if (!player) continue;
+
+      try {
+        if (typeof player.getPlayerResponse === "function") {
+          const resp = player.getPlayerResponse();
+          const info = extractChannelInfo(resp);
+          mergeInfo(out, verifyCandidate(info, currentVideoId));
+        }
+      } catch {
+        // Ignore player hook errors
+      }
+
+      try {
+        if (typeof player.getVideoData === "function") {
+          const vd = player.getVideoData();
+          if (vd && typeof vd === "object") {
+            const vdVid = typeof vd.video_id === "string" ? vd.video_id : null;
+            if (!currentVideoId || !vdVid || vdVid === currentVideoId) {
+              if (!out.channelId && isValidChannelId(vd.ucid)) {
+                out.channelId = vd.ucid;
+              }
+              if (typeof vd.author === "string") {
+                if (!out.channelId && isValidChannelId(vd.author)) {
+                  out.channelId = vd.author;
+                } else if (!out.handle && vd.author.trim().startsWith("@")) {
+                  out.handle = normalizeHandle(vd.author);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore getVideoData errors
+      }
+
+      if (out.channelId && out.handle) break;
+    }
+
+    const flexy = document.querySelector("ytd-watch-flexy") as FlexyLike | null;
+    if (flexy) {
+      const isHidden = flexy.hasAttribute?.("hidden") ?? false;
+      const flexyAttrVid = flexy.getAttribute?.("video-id") || null;
+      const skipForHiddenChannel = !currentVideoId && isHidden;
+      const skipForMismatch =
+        Boolean(currentVideoId && flexyAttrVid && flexyAttrVid !== currentVideoId);
+
+      if (!skipForHiddenChannel && !skipForMismatch) {
+        if (flexy.playerData) {
+          mergeInfo(out, verifyCandidate(extractChannelInfo(flexy.playerData), currentVideoId));
+        }
+        if ((!out.channelId || !out.handle) && flexy.data) {
+          mergeInfo(out, verifyCandidate(extractChannelInfo(flexy.data), currentVideoId));
+        }
+      }
+    }
+
+    return out;
+  }
+
+  function resolveFromDomFallbacks(
+    currentVideoId: string | null
+  ): { channelId: string | null; handle: string | null } {
+    const out = { channelId: null as string | null, handle: null as string | null };
+
+    const metaVideoId =
+      document.querySelector('meta[itemprop="videoId"]')?.getAttribute("content") || null;
+    const canonicalHref =
+      document.querySelector('link[rel="canonical"]')?.getAttribute("href") || null;
+    const canonicalVideoId = extractVideoIdFromUrl(canonicalHref);
+    const flexyAttrVid =
+      document.querySelector("ytd-watch-flexy")?.getAttribute("video-id") || null;
+
+    const domHasMismatchedVideo =
+      Boolean(currentVideoId) &&
+      ((metaVideoId !== null && metaVideoId !== currentVideoId) ||
+        (canonicalVideoId !== null && canonicalVideoId !== currentVideoId) ||
+        (flexyAttrVid !== null && flexyAttrVid !== currentVideoId));
+
+    if (!domHasMismatchedVideo) {
+      // On SPA navigation, YouTube often leaves <meta itemprop="channelId"> and <link rel="canonical">
+      // from the initial cold-load page unless videoId / handle on those tags matches the new page.
+      const urlHandle = extractHandleFromUrl(location.href);
+      const canonicalHandle = extractHandleFromUrl(canonicalHref);
+      const metaFresh =
+        !hasSpaNavigated ||
+        (currentVideoId !== null &&
+          (metaVideoId === currentVideoId || canonicalVideoId === currentVideoId)) ||
+        (currentVideoId === null && urlHandle !== null && canonicalHandle === urlHandle);
+
+      if (metaFresh) {
+        const metaChannelId =
+          document.querySelector('meta[itemprop="channelId"]')?.getAttribute("content") || null;
+        if (isValidChannelId(metaChannelId)) {
+          out.channelId = metaChannelId;
+        }
+        if (canonicalHref) {
+          if (!out.channelId) out.channelId = extractChannelIdFromUrl(canonicalHref);
+          if (!out.handle) out.handle = extractHandleFromUrl(canonicalHref);
+        }
+      }
+
+      const ownerDomTrusted =
+        !awaitingSpaFinish ||
+        (currentVideoId !== null && flexyAttrVid === currentVideoId);
+
+      if (ownerDomTrusted) {
+        const selectors = [
+          '#owner a[href*="/channel/UC"]',
+          '#owner a[href*="/@"]',
+          '#channel-name a[href*="/channel/UC"]',
+          '#channel-name a[href*="/@"]',
+        ];
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          const href = el?.getAttribute("href");
+          if (!href) continue;
+          if (!out.channelId) out.channelId = extractChannelIdFromUrl(href);
+          if (!out.handle) out.handle = extractHandleFromUrl(href);
+          if (out.channelId && out.handle) break;
+        }
+      }
+    }
+
+    return out;
+  }
+
+  function resolveAllSources(
+    event: DeadboltChannelMsg["event"],
+    detail?: unknown,
+    forceEmit = false
+  ): void {
+    const currentUrl = location.href;
+    const currentVideoId = extractVideoIdFromUrl(currentUrl);
+    const acc = { channelId: null as string | null, handle: null as string | null };
+
+    if (currentVideoId) {
+      const cached = videoChannelCache.get(currentVideoId);
+      if (cached) {
+        mergeInfo(acc, cached);
+      }
+    }
+
+    if (detail) {
+      const fromDetail = extractFromNavigateDetail(detail, currentVideoId);
+      mergeInfo(acc, verifyCandidate(fromDetail, currentVideoId));
+    }
+
+    if (!acc.channelId || !acc.handle) {
+      mergeInfo(acc, resolveFromPlayerElements(currentVideoId));
+    }
+
+    if (!acc.channelId || !acc.handle) {
+      mergeInfo(acc, verifyCandidate(extractChannelInfo(w.ytInitialPlayerResponse), currentVideoId));
+      mergeInfo(acc, verifyCandidate(extractChannelInfo(w.ytInitialData), currentVideoId));
+    }
+
+    if (!acc.channelId || !acc.handle) {
+      mergeInfo(acc, resolveFromDomFallbacks(currentVideoId));
+    }
+
+    if (currentVideoId && (acc.channelId || acc.handle)) {
+      cacheVideoChannel(currentVideoId, acc.channelId, acc.handle);
+    }
+
+    if (acc.channelId) {
+      clearPollTimers();
+    }
+
+    postInfo(event, currentUrl, currentVideoId, acc.channelId, acc.handle, forceEmit);
+  }
+
+  function scheduleFollowUpPolls(): void {
+    clearPollTimers();
+    for (const delay of [50, 150, 400, 800]) {
+      const id = window.setTimeout(() => {
+        resolveAllSources("dom-poll");
+      }, delay);
+      pollTimers.push(id);
+    }
+  }
+
+  function onUrlOrVideoChange(event: DeadboltChannelMsg["event"]): void {
+    const nextUrl = location.href;
+    const nextVideoId = extractVideoIdFromUrl(nextUrl);
+    if (nextUrl === lastUrl && nextVideoId === lastVideoId) return;
+    lastUrl = nextUrl;
+    lastVideoId = nextVideoId;
+    hasSpaNavigated = true;
+    resolveAllSources(event, undefined, true);
+    scheduleFollowUpPolls();
+  }
+
+  function extractVideoIdFromBody(body: unknown): string | null {
+    if (typeof body !== "string" || !body.startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(body) as { videoId?: unknown };
+      return typeof parsed.videoId === "string" && parsed.videoId.length > 0
+        ? parsed.videoId
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function handleApiPayload(json: unknown, requestVideoId: string | null): void {
+    const info = extractChannelInfo(json);
+    const payloadVideoId = info.videoId ?? requestVideoId;
+    if (!info.channelId && !info.handle) return;
+
+    if (payloadVideoId) {
+      cacheVideoChannel(payloadVideoId, info.channelId, info.handle);
+    }
+
+    const currentUrl = location.href;
+    const currentVideoId = extractVideoIdFromUrl(currentUrl);
+    if (currentVideoId && payloadVideoId && payloadVideoId !== currentVideoId) {
+      // Stale API response for a previous video; cached by its own videoId, never applied here.
+      return;
+    }
+
+    if (info.channelId) {
+      clearPollTimers();
+    }
+    postInfo("api", currentUrl, currentVideoId ?? payloadVideoId, info.channelId, info.handle);
+  }
+
+  function isWatchedApiUrl(urlStr: string): boolean {
+    return (
+      urlStr.includes("/youtubei/v1/player") ||
+      urlStr.includes("/youtubei/v1/next") ||
+      urlStr.includes("/youtubei/v1/browse") ||
+      urlStr.includes("/youtubei/v1/reel/")
+    );
+  }
+
+  // Wrap window.fetch cleanly (non-blocking clone)
+  if (typeof window.fetch === "function") {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async function (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const reqVideoId = extractVideoIdFromBody(init?.body);
+      const resp = await origFetch(input, init);
+      if (isWatchedApiUrl(urlStr)) {
+        try {
+          const clone = resp.clone();
+          clone
+            .json()
+            .then((json) => handleApiPayload(json, reqVideoId))
+            .catch(() => {});
+        } catch {
+          // Ignore clone errors
+        }
+      }
+      return resp;
+    };
+  }
+
+  // Wrap XMLHttpRequest cleanly
+  if (typeof XMLHttpRequest !== "undefined") {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (
+      method: string,
+      url: string | URL,
+      async?: boolean,
+      username?: string | null,
+      password?: string | null
+    ) {
+      (this as XMLHttpRequest & { __deadboltUrl?: string }).__deadboltUrl = String(url);
+      return origOpen.call(
+        this,
+        method,
+        url,
+        async ?? true,
+        username ?? null,
+        password ?? null
+      );
+    };
+    XMLHttpRequest.prototype.send = function (
+      body?: Document | XMLHttpRequestBodyInit | null
+    ) {
+      const urlStr = (this as XMLHttpRequest & { __deadboltUrl?: string }).__deadboltUrl ?? "";
+      if (isWatchedApiUrl(urlStr)) {
+        const reqVideoId = extractVideoIdFromBody(body);
+        this.addEventListener("load", () => {
+          try {
+            if (this.responseType === "json" && this.response && typeof this.response === "object") {
+              handleApiPayload(this.response, reqVideoId);
+            } else if (
+              (this.responseType === "" || this.responseType === "text") &&
+              typeof this.responseText === "string" &&
+              this.responseText.startsWith("{")
+            ) {
+              handleApiPayload(JSON.parse(this.responseText), reqVideoId);
+            }
+          } catch {
+            // Ignore parse errors
+          }
+        });
+      }
+      return origSend.call(this, body);
+    };
+  }
+
+  // Wrap history.pushState / replaceState & popstate so URL/videoId changes always re-emit
+  if (typeof history !== "undefined") {
+    const origPushState = history.pushState.bind(history);
+    const origReplaceState = history.replaceState.bind(history);
+    history.pushState = function (...args: Parameters<History["pushState"]>) {
+      const res = origPushState(...args);
+      onUrlOrVideoChange("url-change");
+      return res;
+    };
+    history.replaceState = function (...args: Parameters<History["replaceState"]>) {
+      const res = origReplaceState(...args);
+      onUrlOrVideoChange("url-change");
+      return res;
+    };
+  }
+  window.addEventListener("popstate", () => {
+    onUrlOrVideoChange("url-change");
+  });
+
+  // YouTube SPA navigation events
+  window.addEventListener("yt-navigate-start", (ev) => {
+    hasSpaNavigated = true;
+    awaitingSpaFinish = true;
+    clearPollTimers();
+    const detail = (ev as CustomEvent).detail as { url?: unknown; endpoint?: { watchEndpoint?: { videoId?: unknown } } } | undefined;
+    let navUrl = location.href;
+    if (typeof detail?.url === "string" && detail.url.length > 0) {
+      try {
+        navUrl = new URL(detail.url, location.origin).href;
+      } catch {
+        navUrl = location.href;
+      }
+    }
+    const navVideoId =
+      extractVideoIdFromUrl(navUrl) ??
+      (typeof detail?.endpoint?.watchEndpoint?.videoId === "string"
+        ? detail.endpoint.watchEndpoint.videoId
+        : null);
+    lastUrl = navUrl;
+    lastVideoId = navVideoId;
+    postInfo("navigate-start", navUrl, navVideoId, null, null, true);
+  });
+
+  window.addEventListener("yt-page-data-updated", (ev) => {
+    hasSpaNavigated = true;
+    awaitingSpaFinish = false;
+    lastUrl = location.href;
+    lastVideoId = extractVideoIdFromUrl(location.href);
+    resolveAllSources("page-data", (ev as CustomEvent).detail, true);
+    scheduleFollowUpPolls();
+  });
+
+  window.addEventListener("yt-navigate-finish", (ev) => {
+    hasSpaNavigated = true;
+    awaitingSpaFinish = false;
+    lastUrl = location.href;
+    lastVideoId = extractVideoIdFromUrl(location.href);
+    resolveAllSources("navigate-finish", (ev as CustomEvent).detail, true);
+    scheduleFollowUpPolls();
+  });
+
+  // Immediately inspect already-populated globals/player/DOM (critical for MV2 <script> injection timing)
+  resolveAllSources("init", undefined, true);
+})();

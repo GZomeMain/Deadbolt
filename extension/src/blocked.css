@@ -1,0 +1,67 @@
+:root {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0d1017;
+  color: #e5e7eb;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.card {
+  width: min(520px, 90vw);
+  background: #161b26;
+  border: 1px solid #2a3244;
+  border-radius: 12px;
+  padding: 28px 32px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+
+.badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-radius: 999px;
+  padding: 4px 10px;
+  margin-bottom: 14px;
+}
+
+h1 {
+  margin: 0 0 10px;
+  font-size: 24px;
+  font-weight: 650;
+  color: #f9fafb;
+}
+
+p {
+  margin: 0 0 18px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.meta {
+  background: #0f131c;
+  border: 1px solid #222938;
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.meta span {
+  color: #94a3b8;
+  margin-right: 6px;
+}
+
+code {
+  color: #93c5fd;
+}

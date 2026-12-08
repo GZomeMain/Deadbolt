@@ -1,0 +1,749 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+import { computePongHmac } from "../src/shared/hmac.ts";
+import { FAIL_CLOSED_TIMEOUT_MS, FailClosedGuard } from "../src/shared/fallback.ts";
+import {
+  classifyYoutubeUrl,
+  evaluateYoutubeAccess,
+  isRestrictedSettingsUrl,
+} from "../src/shared/rules.ts";
+import {
+  extractFromNavigateDetail,
+  extractVideoIdFromUrl,
+} from "../src/shared/yt-extractor.ts";
+import {
+  buildRestoreUrl,
+  extractSafeRestoreUrlFromBlocked,
+  isSafeHttpUrl,
+} from "../src/shared/restore.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.resolve(__dirname, "..", "dist");
+
+test("manifest.json validation across chromium-mv3, chromium-mv2, and gecko-mv2", () => {
+  const mv3 = JSON.parse(
+    fs.readFileSync(path.join(distDir, "chromium-mv3", "manifest.json"), "utf8")
+  );
+  assert.equal(mv3.manifest_version, 3);
+  assert.equal(mv3.background.service_worker, "background.js");
+  assert.ok(mv3.key && mv3.key.length > 100);
+  assert.equal(mv3.content_scripts[0].world, "MAIN");
+  assert.equal(mv3.content_scripts[0].all_frames, true);
+  assert.equal(mv3.content_scripts[1].world, "ISOLATED");
+  assert.equal(mv3.content_scripts[1].run_at, "document_start");
+
+  const mv2 = JSON.parse(
+    fs.readFileSync(path.join(distDir, "chromium-mv2", "manifest.json"), "utf8")
+  );
+  assert.equal(mv2.manifest_version, 2);
+  assert.equal(mv2.key, mv3.key);
+  assert.equal(mv2.background.persistent, true);
+  assert.ok(mv2.web_accessible_resources.includes("yt-main.js"));
+
+  const gecko = JSON.parse(
+    fs.readFileSync(path.join(distDir, "gecko-mv2", "manifest.json"), "utf8")
+  );
+  assert.equal(gecko.manifest_version, 2);
+  assert.equal(gecko.browser_specific_settings.gecko.id, "blocker@local");
+  assert.equal(gecko.background.persistent, true);
+  assert.ok(gecko.web_accessible_resources.includes("yt-main.js"));
+
+  for (const target of ["chromium-mv3", "chromium-mv2", "gecko-mv2"]) {
+    for (const file of ["background.js", "yt-main.js", "yt-isolated.js", "blocked.html", "blocked.js"]) {
+      assert.ok(fs.existsSync(path.join(distDir, target, file)), `missing ${target}/${file}`);
+    }
+  }
+});
+
+const ALLOWLIST_RULE = {
+  mode: "allowlist",
+  channel_ids: ["UC_allowed_channel_123456"],
+  handles: ["@allowedchan"],
+  block_home_feed: true,
+  block_shorts: true,
+  block_search: true,
+  block_embeds: true,
+};
+
+const BLOCKLIST_RULE = {
+  mode: "blocklist",
+  channel_ids: ["UC_blocked_channel_123456"],
+  handles: ["@blockedchan"],
+  block_home_feed: false,
+  block_shorts: false,
+  block_search: false,
+  block_embeds: false,
+};
+
+test("YouTube allowlist filtering across /watch, /shorts, /live, /@handle, /channel/UC..., and embeds", () => {
+  // Home feed & search blocked
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, { url: "https://www.youtube.com/" }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, { url: "https://www.youtube.com/results?search_query=rust" }).action,
+    "block"
+  );
+
+  // /watch allowed only for canonical UC... ID
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/watch?v=abc",
+      channelId: "UC_allowed_channel_123456",
+    }).action,
+    "allow"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/watch?v=abc",
+      channelId: "UC_other_channel_999999",
+    }).action,
+    "block"
+  );
+
+  // Unresolved /watch or /live returns pending (triggers 2s fail-closed timer)
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/watch?v=abc",
+      channelId: null,
+    }).action,
+    "pending"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/live/xyz123",
+      channelId: null,
+    }).action,
+    "pending"
+  );
+
+  // /shorts blocked when block_shorts is true
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/shorts/s123",
+      channelId: "UC_allowed_channel_123456",
+    }).action,
+    "block"
+  );
+
+  // /channel/UC... matches directly from URL
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/channel/UC_allowed_channel_123456/videos",
+    }).action,
+    "allow"
+  );
+
+  // /@handle resolves via handleToChannelId cache
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/@allowedchan",
+      handleToChannelId: { "@allowedchan": "UC_allowed_channel_123456" },
+    }).action,
+    "allow"
+  );
+
+  // youtube-nocookie.com/embed/* blocked when block_embeds is true
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+      channelId: "UC_allowed_channel_123456",
+    }).action,
+    "block"
+  );
+});
+
+test("YouTube blocklist filtering across /watch, /shorts, /live, /@handle, /channel/UC..., and embeds", () => {
+  assert.equal(
+    evaluateYoutubeAccess(BLOCKLIST_RULE, {
+      url: "https://www.youtube.com/watch?v=1",
+      channelId: "UC_blocked_channel_123456",
+    }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(BLOCKLIST_RULE, {
+      url: "https://www.youtube.com/shorts/s1",
+      channelId: "UC_clean_channel_123456",
+    }).action,
+    "allow"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(BLOCKLIST_RULE, {
+      url: "https://www.youtube.com/live/l1",
+      channelId: "UC_blocked_channel_123456",
+    }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(BLOCKLIST_RULE, {
+      url: "https://www.youtube.com/@blockedchan",
+    }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(BLOCKLIST_RULE, {
+      url: "https://www.youtube-nocookie.com/embed/vid1",
+      channelId: "UC_blocked_channel_123456",
+    }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(BLOCKLIST_RULE, {
+      url: "https://www.youtube-nocookie.com/embed/vid1",
+      channelId: "UC_clean_channel_123456",
+    }).action,
+    "allow"
+  );
+
+  assert.equal(
+    classifyYoutubeUrl("https://www.youtube-nocookie.com/embed/abc").isEmbed,
+    true
+  );
+  assert.equal(isRestrictedSettingsUrl("chrome://extensions"), true);
+  assert.equal(isRestrictedSettingsUrl("about:config"), true);
+});
+
+test("WebCrypto HMAC-SHA256 matches Node crypto HMAC", async () => {
+  const secretHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const nonce = "a1b2c3d4e5f60718";
+  const extId = "blocker@local";
+
+  const actual = await computePongHmac(secretHex, nonce, extId);
+  const expected = crypto
+    .createHmac("sha256", Buffer.from(secretHex, "hex"))
+    .update(nonce + extId)
+    .digest("hex");
+
+  assert.equal(actual, expected);
+
+  // Shared cross-language test vector matching crates/shared/src/hmac_auth.rs
+  const vecActual = await computePongHmac(
+    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "deadbeefcafebabe",
+    "blocker@local"
+  );
+  assert.equal(
+    vecActual,
+    "84028e1f5c5fb5931662ab05e74e410499cf6eb056afb35cb4343e1fd157c50c"
+  );
+});
+
+test("2-second fail-closed fallback blocks /watch, /shorts, and /live when UC... never resolves", () => {
+  for (const url of [
+    "https://www.youtube.com/watch?v=unresolved1",
+    "https://www.youtube.com/shorts/unresolved2",
+    "https://www.youtube.com/live/unresolved3",
+  ]) {
+    let scheduledMs = null;
+    let scheduledCb = null;
+    let pendingCount = 0;
+    let allowedCount = 0;
+    let blockedReason = null;
+
+    const guard = new FailClosedGuard({
+      timerHost: {
+        setTimeout(cb, ms) {
+          scheduledCb = cb;
+          scheduledMs = ms;
+          return 1;
+        },
+        clearTimeout() {},
+      },
+      onPending: () => {
+        pendingCount += 1;
+      },
+      onAllow: () => {
+        allowedCount += 1;
+      },
+      onBlock: (reason) => {
+        blockedReason = reason;
+      },
+    });
+
+    const rule = {
+      ...ALLOWLIST_RULE,
+      block_shorts: false, // test /shorts fallback when shorts aren't blanket-blocked
+    };
+
+    guard.evaluate(rule, { url, channelId: null });
+    assert.equal(pendingCount, 1);
+    assert.equal(allowedCount, 0);
+    assert.equal(blockedReason, null);
+    assert.equal(scheduledMs, FAIL_CLOSED_TIMEOUT_MS);
+
+    // Fire the 2-second timeout with still-unresolved UC... channel ID
+    scheduledCb();
+    assert.match(blockedReason, /Timed out \(2s\)/);
+  }
+});
+
+test("SPA extractor handles yt-navigate-finish/yt-page-data-updated payloads and rejects stale videoId", () => {
+  const fromPlayerResp = extractFromNavigateDetail(
+    {
+      response: {
+        playerResponse: {
+          videoDetails: {
+            videoId: "vidNew",
+            channelId: "UC_allowed_channel_123456",
+          },
+        },
+      },
+    },
+    "vidNew"
+  );
+  assert.equal(fromPlayerResp.channelId, "UC_allowed_channel_123456");
+  assert.equal(fromPlayerResp.videoId, "vidNew");
+
+  const fromNextContents = extractFromNavigateDetail(
+    {
+      response: {
+        response: {
+          currentVideoEndpoint: { watchEndpoint: { videoId: "vidNext" } },
+          contents: {
+            twoColumnWatchNextResults: {
+              results: {
+                results: {
+                  contents: [
+                    {
+                      videoSecondaryInfoRenderer: {
+                        owner: {
+                          videoOwnerRenderer: {
+                            navigationEndpoint: {
+                              browseEndpoint: {
+                                browseId: "UC_allowed_channel_123456",
+                                canonicalBaseUrl: "/@allowedchan",
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    "vidNext"
+  );
+  assert.equal(fromNextContents.channelId, "UC_allowed_channel_123456");
+  assert.equal(fromNextContents.handle, "@allowedchan");
+
+  const fromEndpoint = extractFromNavigateDetail(
+    {
+      endpoint: {
+        browseEndpoint: {
+          browseId: "UC_allowed_channel_123456",
+          canonicalBaseUrl: "/@allowedchan",
+        },
+      },
+    },
+    null
+  );
+  assert.equal(fromEndpoint.channelId, "UC_allowed_channel_123456");
+  assert.equal(fromEndpoint.handle, "@allowedchan");
+
+  // Stale playerResponse for an old videoId must be rejected when expecting vidNew
+  const stale = extractFromNavigateDetail(
+    {
+      response: {
+        playerResponse: {
+          videoDetails: {
+            videoId: "vidOld",
+            channelId: "UC_other_channel_999999",
+          },
+        },
+      },
+    },
+    "vidNew"
+  );
+  assert.equal(stale.channelId, null);
+  assert.equal(extractVideoIdFromUrl("https://www.youtube.com/watch?v=abc123&t=5s"), "abc123");
+});
+
+test("SPA navigation from allowlisted /@handle channel page to /watch?v=... stays allowed (and blocked video uses location.replace)", async () => {
+  const ytMainCode = fs.readFileSync(path.join(distDir, "chromium-mv2", "yt-main.js"), "utf8");
+  const ytIsoCode = fs.readFileSync(path.join(distDir, "chromium-mv2", "yt-isolated.js"), "utf8");
+
+  const listeners = new Map();
+  const docListeners = new Map();
+  const addListener = (map, type, fn) => {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+  };
+  const dispatch = (map, type, eventObj) => {
+    for (const fn of map.get(type) ?? []) {
+      fn(eventObj);
+    }
+  };
+
+  class MockElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map();
+      this.children = [];
+      this.id = "";
+      this.textContent = "";
+      this.src = "";
+      this.async = true;
+      this.paused = false;
+      this.muted = false;
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attrs.get(k) ?? null;
+    }
+    removeAttribute(k) {
+      this.attrs.delete(k);
+    }
+    hasAttribute(k) {
+      return this.attrs.has(k);
+    }
+    appendChild(child) {
+      this.children.push(child);
+      if (child.id) elementsById.set(child.id, child);
+      return child;
+    }
+    prepend(child) {
+      this.children.unshift(child);
+      if (child.id) elementsById.set(child.id, child);
+      if (child.tagName === "SCRIPT" && child.src.endsWith("yt-main.js")) {
+        injectedScripts.push(child);
+      }
+      return child;
+    }
+    remove() {}
+    addEventListener() {}
+    pause() {
+      this.paused = true;
+    }
+    load() {}
+  }
+
+  class MockHTMLVideoElement extends MockElement {
+    constructor() {
+      super("video");
+    }
+  }
+
+  const elementsById = new Map();
+  const injectedScripts = [];
+  const replaceCalls = [];
+  const storageState = {
+    activeRule: {
+      locked: true,
+      locked_until_utc: "2026-12-09T00:00:00Z",
+      remaining_monotonic_secs: 3600,
+      blocked_exes: [],
+      blocked_window_titles: [],
+      youtube: ALLOWLIST_RULE,
+    },
+    handleToChannelId: {},
+  };
+
+  const docEl = new MockElement("html");
+  let headEl = null; // Initially null at document_start to exercise MV2 injection retry
+
+  const locationObj = {
+    href: "https://www.youtube.com/@allowedchan",
+    origin: "https://www.youtube.com",
+    replace(url) {
+      replaceCalls.push(url);
+    },
+  };
+
+  const historyObj = {
+    pushState(_state, _title, url) {
+      locationObj.href = new URL(url, locationObj.origin).href;
+    },
+    replaceState(_state, _title, url) {
+      locationObj.href = new URL(url, locationObj.origin).href;
+    },
+  };
+
+  const timers = [];
+  const docObj = {
+    get head() {
+      return headEl;
+    },
+    get documentElement() {
+      return headEl ? docEl : null;
+    },
+    createElement(tag) {
+      return new MockElement(tag);
+    },
+    getElementById(id) {
+      return elementsById.get(id) ?? null;
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    addEventListener(type, fn) {
+      addListener(docListeners, type, fn);
+    },
+  };
+
+  let fetchResponder = async () => ({
+    clone() {
+      return {
+        async json() {
+          return {};
+        },
+      };
+    },
+  });
+
+  let vmCtx = null;
+  const sandbox = {
+    URL,
+    CustomEvent: class CustomEvent {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    HTMLVideoElement: MockHTMLVideoElement,
+    location: locationObj,
+    history: historyObj,
+    document: docObj,
+    fetch: (input, init) => fetchResponder(input, init),
+    setTimeout(fn, ms) {
+      const entry = { id: timers.length + 1, fn, ms, cleared: false };
+      timers.push(entry);
+      return entry.id;
+    },
+    clearTimeout(id) {
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    addEventListener(type, fn) {
+      addListener(listeners, type, fn);
+    },
+    postMessage(data) {
+      dispatch(listeners, "message", { source: vmCtx, data });
+    },
+    chrome: {
+      runtime: {
+        getManifest: () => ({ manifest_version: 2 }),
+        getURL: (p) => `chrome-extension://plmkcidmcagfgedhbmibhfkfhmajdgfl/${p}`,
+      },
+      storage: {
+        local: {
+          get(keys, cb) {
+            const out = {};
+            for (const k of keys) out[k] = storageState[k];
+            cb(out);
+          },
+          set(items, cb) {
+            Object.assign(storageState, items);
+            if (cb) cb();
+          },
+        },
+        onChanged: {
+          addListener() {},
+        },
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.top = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vmCtx = vm.runInContext("window", ctx);
+  vm.runInContext(ytIsoCode, ctx);
+
+  // Before head/documentElement exists, MV2 retry timer should be queued and message listener ready
+  assert.equal(injectedScripts.length, 0);
+  assert.ok((listeners.get("message") ?? []).length >= 1);
+
+  // Now head & documentElement become ready; run retry timer to inject yt-main.js
+  headEl = new MockElement("head");
+  for (const t of timers.filter((x) => !x.cleared && x.ms === 10)) {
+    t.cleared = true;
+    t.fn();
+  }
+  assert.equal(injectedScripts.length, 1);
+
+  // Populate initial channel page global and execute injected yt-main.js
+  sandbox.ytInitialData = {
+    metadata: {
+      channelMetadataRenderer: {
+        externalId: "UC_allowed_channel_123456",
+        vanityChannelUrl: "https://www.youtube.com/@allowedchan",
+      },
+    },
+  };
+  vm.runInContext(ytMainCode, ctx);
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Channel page allowed -> data-deadbolt-pending removed & handle cached
+  assert.equal(docEl.getAttribute("data-deadbolt-pending"), null);
+  assert.equal(storageState.handleToChannelId["@allowedchan"], "UC_allowed_channel_123456");
+  assert.equal(replaceCalls.length, 0);
+
+  // Simulate SPA navigation from /@allowedchan to /watch?v=vidAllowed1 (same channel)
+  // Also leave stale ytInitialPlayerResponse for another channel to verify stale videoId rejection
+  sandbox.ytInitialPlayerResponse = {
+    videoDetails: {
+      videoId: "staleOldVid",
+      channelId: "UC_other_channel_999999",
+    },
+  };
+
+  dispatch(listeners, "yt-navigate-start", {
+    detail: { url: "/watch?v=vidAllowed1" },
+  });
+  assert.equal(docEl.getAttribute("data-deadbolt-pending"), "1");
+
+  // While pending, a <video> attempting to play is muted and paused via captured play listener
+  const vidEl = new MockHTMLVideoElement();
+  dispatch(docListeners, "play", { target: vidEl });
+  assert.equal(vidEl.paused, true);
+  assert.equal(vidEl.muted, true);
+
+  historyObj.pushState({}, "", "/watch?v=vidAllowed1");
+  dispatch(listeners, "yt-navigate-finish", {
+    detail: {
+      response: {
+        playerResponse: {
+          videoDetails: {
+            videoId: "vidAllowed1",
+            channelId: "UC_allowed_channel_123456",
+          },
+        },
+      },
+    },
+  });
+
+  // Allowlisted video must NOT be blocked and pending attribute must clear
+  assert.equal(replaceCalls.length, 0);
+  assert.equal(docEl.getAttribute("data-deadbolt-pending"), null);
+
+  // Now navigate to a non-allowlisted video and resolve via wrapped fetch(/youtubei/v1/player)
+  fetchResponder = async () => ({
+    clone() {
+      return {
+        async json() {
+          return {
+            videoDetails: {
+              videoId: "vidBlocked2",
+              channelId: "UC_other_channel_999999",
+            },
+          };
+        },
+      };
+    },
+  });
+
+  dispatch(listeners, "yt-navigate-start", {
+    detail: { url: "/watch?v=vidBlocked2" },
+  });
+  historyObj.pushState({}, "", "/watch?v=vidBlocked2");
+  await sandbox.fetch("https://www.youtube.com/youtubei/v1/player", {
+    method: "POST",
+    body: JSON.stringify({ videoId: "vidBlocked2" }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(replaceCalls.length, 1);
+  assert.match(replaceCalls[0], /blocked\.html\?reason=/);
+});
+
+test("buildRestoreUrl captures video timestamp and validates safe http/https restore URLs", () => {
+  // /watch with currentTime >= 1 sets t=<floor>s
+  assert.equal(
+    buildRestoreUrl("https://www.youtube.com/watch?v=abc123", 125.9),
+    "https://www.youtube.com/watch?v=abc123&t=125s"
+  );
+
+  // /watch with existing t= and currentTime = 0 preserves original URL and t= as-is
+  assert.equal(
+    buildRestoreUrl("https://www.youtube.com/watch?v=abc123&t=42s", 0),
+    "https://www.youtube.com/watch?v=abc123&t=42s"
+  );
+  assert.equal(
+    buildRestoreUrl("https://www.youtube.com/watch?v=abc123&t=42s"),
+    "https://www.youtube.com/watch?v=abc123&t=42s"
+  );
+
+  // /live with currentTime >= 1 sets t=<floor>s
+  assert.equal(
+    buildRestoreUrl("https://www.youtube.com/live/stream99", 61.2),
+    "https://www.youtube.com/live/stream99?t=61s"
+  );
+
+  // Non-video URLs (channel, home, search) remain unchanged even with currentTime
+  assert.equal(
+    buildRestoreUrl("https://www.youtube.com/@somechan", 30),
+    "https://www.youtube.com/@somechan"
+  );
+  assert.equal(
+    buildRestoreUrl("https://www.youtube.com/results?search_query=rust", 30),
+    "https://www.youtube.com/results?search_query=rust"
+  );
+
+  // Strict http:/https: protocol validation rejects javascript: and file: URLs
+  assert.equal(isSafeHttpUrl("https://www.youtube.com/watch?v=abc123&t=125s"), true);
+  assert.equal(isSafeHttpUrl("http://localhost:8080/test"), true);
+  assert.equal(isSafeHttpUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeHttpUrl("file:///C:/Windows/System32/cmd.exe"), false);
+
+  assert.equal(
+    extractSafeRestoreUrlFromBlocked(
+      "chrome-extension://id/blocked.html?reason=x&url=" +
+        encodeURIComponent("https://www.youtube.com/watch?v=abc123&t=125s")
+    ),
+    "https://www.youtube.com/watch?v=abc123&t=125s"
+  );
+  assert.equal(
+    extractSafeRestoreUrlFromBlocked(
+      "chrome-extension://id/blocked.html?reason=x&url=" +
+        encodeURIComponent("javascript:alert(1)")
+    ),
+    null
+  );
+  assert.equal(
+    extractSafeRestoreUrlFromBlocked(
+      "chrome-extension://id/blocked.html?reason=x&url=" +
+        encodeURIComponent("file:///etc/passwd")
+    ),
+    null
+  );
+});
+
+test("block_live flag blocks /live independently even when channel is allowlisted", () => {
+  const ruleWithLiveBlocked = {
+    ...ALLOWLIST_RULE,
+    block_live: true,
+  };
+  assert.equal(
+    evaluateYoutubeAccess(ruleWithLiveBlocked, {
+      url: "https://www.youtube.com/live/stream123",
+      channelId: "UC_allowed_channel_123456",
+    }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(ruleWithLiveBlocked, {
+      url: "https://www.youtube.com/watch?v=vid123",
+      channelId: "UC_allowed_channel_123456",
+    }).action,
+    "allow"
+  );
+});

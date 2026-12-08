@@ -1,0 +1,1466 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Datelike, NaiveTime, Timelike, Utc, Weekday};
+use rand::RngCore;
+use serde::{Deserialize, Deserializer, Serialize};
+use thiserror::Error;
+
+use crate::hmac_auth::{compute_state_hmac, verify_state_hmac};
+use crate::os::DataProtector;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockMode {
+    Allowlist,
+    Blocklist,
+}
+
+impl Default for BlockMode {
+    fn default() -> Self {
+        Self::Blocklist
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserEngine {
+    Chromium,
+    Gecko,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedBrowser {
+    pub exe: String,
+    pub engine: BrowserEngine,
+    #[serde(default)]
+    pub allowed_user_data_dirs: Vec<String>,
+}
+
+/// Exempted renderer executable (e.g. Obsidian, VS Code) matched by verified exe/PE metadata/path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExemptRenderer {
+    pub exe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_contains: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ExemptRenderer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Simple(String),
+            Detailed {
+                exe: String,
+                #[serde(default)]
+                original_filename: Option<String>,
+                #[serde(default)]
+                path_contains: Option<String>,
+            },
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Simple(exe) => Ok(Self {
+                exe,
+                original_filename: None,
+                path_contains: None,
+            }),
+            Repr::Detailed {
+                exe,
+                original_filename,
+                path_contains,
+            } => Ok(Self {
+                exe,
+                original_filename,
+                path_contains,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubeRule {
+    pub mode: BlockMode,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+    #[serde(default)]
+    pub handles: Vec<String>,
+    #[serde(default)]
+    pub block_home_feed: bool,
+    #[serde(default)]
+    pub block_shorts: bool,
+    #[serde(default)]
+    pub block_search: bool,
+    #[serde(default)]
+    pub block_embeds: bool,
+    #[serde(default)]
+    pub block_live: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BlockRule {
+    #[serde(default)]
+    pub mode: BlockMode,
+    #[serde(default)]
+    pub blocked_exes: Vec<String>,
+    #[serde(default)]
+    pub blocked_window_titles: Vec<String>,
+    #[serde(default)]
+    pub allowed_browsers: Vec<AllowedBrowser>,
+    #[serde(default)]
+    pub exempt_renderer_exes: Vec<ExemptRenderer>,
+    #[serde(default)]
+    pub youtube: Option<YoutubeRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleWindow {
+    #[serde(default)]
+    pub days: Vec<Weekday>,
+    pub start_hhmm: String,
+    pub end_hhmm: String,
+}
+
+fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(raw.trim(), "%H:%M").ok()
+}
+
+impl ScheduleWindow {
+    /// Evaluates whether `now_utc` falls inside this scheduled time window.
+    /// Supports both same-day windows (`09:00`..`17:00`) and overnight windows (`22:00`..`06:00`).
+    pub fn matches(&self, now_utc: DateTime<Utc>) -> bool {
+        let Some(start) = parse_hhmm(&self.start_hhmm) else {
+            return false;
+        };
+        let Some(end) = parse_hhmm(&self.end_hhmm) else {
+            return false;
+        };
+        let now_time =
+            NaiveTime::from_hms_opt(now_utc.hour(), now_utc.minute(), now_utc.second())
+                .unwrap_or(NaiveTime::MIN);
+        let today = now_utc.weekday();
+
+        if start == end {
+            return self.days.is_empty() || self.days.contains(&today);
+        }
+
+        if start < end {
+            let day_ok = self.days.is_empty() || self.days.contains(&today);
+            day_ok && now_time >= start && now_time < end
+        } else {
+            // Overnight window: either today's start..24:00 or yesterday's 00:00..end
+            let yesterday = today.pred();
+            let matches_today =
+                (self.days.is_empty() || self.days.contains(&today)) && now_time >= start;
+            let matches_yesterday =
+                (self.days.is_empty() || self.days.contains(&yesterday)) && now_time < end;
+            matches_today || matches_yesterday
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LockType {
+    Timer {
+        remaining_monotonic_secs: u64,
+    },
+    Schedule {
+        #[serde(default)]
+        windows: Vec<ScheduleWindow>,
+        lock_end_utc: DateTime<Utc>,
+    },
+    Allowance {
+        daily_budget_secs: u64,
+        #[serde(default)]
+        used_today_secs: u64,
+        #[serde(default)]
+        last_reset_day: String,
+    },
+    Routine {
+        work_secs: u64,
+        break_secs: u64,
+        remaining_cycles: u32,
+        #[serde(default)]
+        in_break: bool,
+        phase_remaining_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UnlockMethod {
+    Unbreakable,
+    RandomText {
+        char_count: usize,
+    },
+    Passcode {
+        salt_hex: String,
+        hash_hex: String,
+    },
+    Cooldown {
+        wait_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockProfile {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub rule: BlockRule,
+    pub lock_type: LockType,
+    pub unlock_method: UnlockMethod,
+}
+
+impl BlockProfile {
+    /// Returns `true` if this block is currently locked against weakening/deletion.
+    pub fn is_locked_at(&self, now_utc: DateTime<Utc>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match &self.lock_type {
+            LockType::Timer {
+                remaining_monotonic_secs,
+            } => *remaining_monotonic_secs > 0,
+            LockType::Schedule { lock_end_utc, .. } => now_utc < *lock_end_utc,
+            LockType::Allowance { .. } => true,
+            LockType::Routine {
+                remaining_cycles,
+                phase_remaining_secs,
+                ..
+            } => *remaining_cycles > 0 || *phase_remaining_secs > 0,
+        }
+    }
+
+    /// Returns `true` if this block's rules should be actively enforced right now.
+    pub fn is_actively_blocking(&self, now_utc: DateTime<Utc>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match &self.lock_type {
+            LockType::Timer {
+                remaining_monotonic_secs,
+            } => *remaining_monotonic_secs > 0,
+            LockType::Schedule {
+                windows,
+                lock_end_utc,
+            } => {
+                now_utc < *lock_end_utc
+                    && (windows.is_empty() || windows.iter().any(|w| w.matches(now_utc)))
+            }
+            LockType::Allowance {
+                daily_budget_secs,
+                used_today_secs,
+                ..
+            } => *used_today_secs >= *daily_budget_secs,
+            LockType::Routine {
+                remaining_cycles,
+                in_break,
+                phase_remaining_secs,
+                ..
+            } => !*in_break && (*remaining_cycles > 0 || *phase_remaining_secs > 0),
+        }
+    }
+
+    /// Returns remaining seconds relevant to the block's lock type for status display.
+    pub fn display_remaining_secs(&self, now_utc: DateTime<Utc>) -> u64 {
+        if !self.enabled {
+            return 0;
+        }
+        match &self.lock_type {
+            LockType::Timer {
+                remaining_monotonic_secs,
+            } => *remaining_monotonic_secs,
+            LockType::Schedule { lock_end_utc, .. } => {
+                (*lock_end_utc - now_utc).num_seconds().max(0) as u64
+            }
+            LockType::Allowance {
+                daily_budget_secs,
+                used_today_secs,
+                ..
+            } => daily_budget_secs.saturating_sub(*used_today_secs),
+            LockType::Routine {
+                phase_remaining_secs,
+                ..
+            } => *phase_remaining_secs,
+        }
+    }
+
+    /// Transitions a block into an unlocked/disabled state after passing its `UnlockMethod`.
+    pub fn mark_unlocked(&mut self) {
+        self.enabled = false;
+        match &mut self.lock_type {
+            LockType::Timer {
+                remaining_monotonic_secs,
+            } => *remaining_monotonic_secs = 0,
+            LockType::Routine {
+                remaining_cycles,
+                in_break,
+                phase_remaining_secs,
+                ..
+            } => {
+                *remaining_cycles = 0;
+                *in_break = false;
+                *phase_remaining_secs = 0;
+            }
+            LockType::Schedule { .. } | LockType::Allowance { .. } => {}
+        }
+    }
+}
+
+/// Union of all currently active `BlockProfile` rules (most restrictive wins).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EffectiveRule {
+    pub locked: bool,
+    #[serde(default)]
+    pub restricts_browsers: bool,
+    #[serde(default)]
+    pub blocked_exes: Vec<String>,
+    #[serde(default)]
+    pub blocked_window_titles: Vec<String>,
+    #[serde(default)]
+    pub allowed_browsers: Vec<AllowedBrowser>,
+    #[serde(default)]
+    pub exempt_renderer_exes: Vec<ExemptRenderer>,
+    #[serde(default)]
+    pub youtube: Option<YoutubeRule>,
+    #[serde(default)]
+    pub remaining_monotonic_secs: u64,
+    #[serde(default)]
+    pub locked_until_utc: Option<DateTime<Utc>>,
+}
+
+impl EffectiveRule {
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub fn has_browser_or_youtube_block(&self) -> bool {
+        self.locked
+            && (self.youtube.is_some()
+                || !self.allowed_browsers.is_empty()
+                || self.restricts_browsers)
+    }
+
+    /// Builds an `EffectiveRule` for a single `BlockRule` (used by `blocker-ctl dry-run`).
+    pub fn from_single_rule(rule: &BlockRule, remaining_secs: u64) -> Self {
+        let restricts_browsers =
+            rule.mode == BlockMode::Allowlist || !rule.allowed_browsers.is_empty();
+        Self {
+            locked: true,
+            restricts_browsers,
+            blocked_exes: rule.blocked_exes.clone(),
+            blocked_window_titles: rule.blocked_window_titles.clone(),
+            allowed_browsers: rule.allowed_browsers.clone(),
+            exempt_renderer_exes: rule.exempt_renderer_exes.clone(),
+            youtube: rule.youtube.clone(),
+            remaining_monotonic_secs: remaining_secs,
+            locked_until_utc: None,
+        }
+    }
+
+    /// Computes the union across all actively blocking `BlockProfile` instances.
+    /// Most restrictive wins:
+    /// - `blocked_exes`, `blocked_window_titles`, `exempt_renderer_exes`: union
+    /// - `allowed_browsers`: intersection across browser-restricting blocks
+    /// - `youtube`: OR of boolean flags; allowlists intersect minus any blocklist entries
+    pub fn compute_union(
+        blocks: &[BlockProfile],
+        now_utc: DateTime<Utc>,
+        fail_closed_tamper: bool,
+    ) -> Self {
+        let active: Vec<&BlockProfile> = blocks
+            .iter()
+            .filter(|b| b.is_actively_blocking(now_utc))
+            .collect();
+
+        if active.is_empty() && !fail_closed_tamper {
+            return Self::default();
+        }
+
+        let mut blocked_exes = Vec::new();
+        let mut seen_exes = HashSet::new();
+        let mut blocked_window_titles = Vec::new();
+        let mut seen_titles = HashSet::new();
+        let mut exempt_renderer_exes = Vec::new();
+        let mut seen_exempts = HashSet::new();
+
+        for b in &active {
+            for exe in &b.rule.blocked_exes {
+                let norm = exe.trim().to_ascii_lowercase();
+                if !norm.is_empty() && seen_exes.insert(norm) {
+                    blocked_exes.push(exe.trim().to_string());
+                }
+            }
+            for title in &b.rule.blocked_window_titles {
+                let norm = title.trim().to_ascii_lowercase();
+                if !norm.is_empty() && seen_titles.insert(norm) {
+                    blocked_window_titles.push(title.trim().to_string());
+                }
+            }
+            for ex in &b.rule.exempt_renderer_exes {
+                let norm = ex.exe.trim().to_ascii_lowercase();
+                if !norm.is_empty() && seen_exempts.insert(norm) {
+                    exempt_renderer_exes.push(ex.clone());
+                }
+            }
+        }
+
+        if fail_closed_tamper {
+            for exe in ["taskmgr.exe", "regedit.exe"] {
+                if seen_exes.insert(exe.to_string()) {
+                    blocked_exes.push(exe.to_string());
+                }
+            }
+            for title in ["Registry Editor", "Date & time", "Installed apps"] {
+                if seen_titles.insert(title.to_ascii_lowercase()) {
+                    blocked_window_titles.push(title.to_string());
+                }
+            }
+        }
+
+        // Browser allowlist intersection across blocks that restrict browsers
+        let browser_restricting: Vec<&BlockProfile> = active
+            .iter()
+            .copied()
+            .filter(|b| b.rule.mode == BlockMode::Allowlist || !b.rule.allowed_browsers.is_empty())
+            .collect();
+
+        let restricts_browsers = fail_closed_tamper || !browser_restricting.is_empty();
+        let allowed_browsers = if fail_closed_tamper || browser_restricting.is_empty() {
+            Vec::new()
+        } else {
+            let mut intersected = browser_restricting[0].rule.allowed_browsers.clone();
+            for other in &browser_restricting[1..] {
+                intersected.retain_mut(|ab| {
+                    if let Some(match_other) = other.rule.allowed_browsers.iter().find(|ob| {
+                        ob.engine == ab.engine && ob.exe.eq_ignore_ascii_case(&ab.exe)
+                    }) {
+                        if !match_other.allowed_user_data_dirs.is_empty() {
+                            if ab.allowed_user_data_dirs.is_empty() {
+                                ab.allowed_user_data_dirs =
+                                    match_other.allowed_user_data_dirs.clone();
+                            } else {
+                                let other_dirs = lower_set(
+                                    match_other.allowed_user_data_dirs.iter().map(String::as_str),
+                                );
+                                ab.allowed_user_data_dirs
+                                    .retain(|d| other_dirs.contains(&d.trim().to_ascii_lowercase()));
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            intersected
+        };
+
+        // YouTube union: OR flags, intersect allowlists, union blocklists
+        let yt_rules: Vec<&YoutubeRule> = active
+            .iter()
+            .filter_map(|b| b.rule.youtube.as_ref())
+            .collect();
+
+        let youtube = if yt_rules.is_empty() {
+            None
+        } else {
+            let block_home_feed = yt_rules.iter().any(|y| y.block_home_feed);
+            let block_shorts = yt_rules.iter().any(|y| y.block_shorts);
+            let block_search = yt_rules.iter().any(|y| y.block_search);
+            let block_embeds = yt_rules.iter().any(|y| y.block_embeds);
+            let block_live = yt_rules.iter().any(|y| y.block_live);
+
+            let allow_rules: Vec<&&YoutubeRule> = yt_rules
+                .iter()
+                .filter(|y| y.mode == BlockMode::Allowlist)
+                .collect();
+            let block_rules: Vec<&&YoutubeRule> = yt_rules
+                .iter()
+                .filter(|y| y.mode == BlockMode::Blocklist)
+                .collect();
+
+            let mut blocked_ids = BTreeSet::new();
+            let mut blocked_handles = BTreeSet::new();
+            for br in block_rules {
+                for id in &br.channel_ids {
+                    blocked_ids.insert(id.trim().to_string());
+                }
+                for h in &br.handles {
+                    blocked_handles.insert(h.trim().to_ascii_lowercase());
+                }
+            }
+
+            if !allow_rules.is_empty() {
+                let mut allowed_ids: BTreeSet<String> = allow_rules[0]
+                    .channel_ids
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .collect();
+                let mut allowed_handles: BTreeSet<String> = allow_rules[0]
+                    .handles
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect();
+
+                for ar in &allow_rules[1..] {
+                    let next_ids: BTreeSet<String> =
+                        ar.channel_ids.iter().map(|s| s.trim().to_string()).collect();
+                    allowed_ids.retain(|id| next_ids.contains(id));
+
+                    let next_handles: BTreeSet<String> = ar
+                        .handles
+                        .iter()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    allowed_handles.retain(|h| next_handles.contains(h));
+                }
+
+                allowed_ids.retain(|id| !blocked_ids.contains(id));
+                allowed_handles.retain(|h| !blocked_handles.contains(h));
+
+                Some(YoutubeRule {
+                    mode: BlockMode::Allowlist,
+                    channel_ids: allowed_ids.into_iter().collect(),
+                    handles: allowed_handles.into_iter().collect(),
+                    block_home_feed,
+                    block_shorts,
+                    block_search,
+                    block_embeds,
+                    block_live,
+                })
+            } else {
+                Some(YoutubeRule {
+                    mode: BlockMode::Blocklist,
+                    channel_ids: blocked_ids.into_iter().collect(),
+                    handles: blocked_handles.into_iter().collect(),
+                    block_home_feed,
+                    block_shorts,
+                    block_search,
+                    block_embeds,
+                    block_live,
+                })
+            }
+        };
+
+        let remaining_monotonic_secs = if fail_closed_tamper {
+            365 * 24 * 3600
+        } else {
+            active
+                .iter()
+                .map(|b| b.display_remaining_secs(now_utc))
+                .max()
+                .unwrap_or(0)
+        };
+
+        let locked_until_utc = if fail_closed_tamper {
+            Some(now_utc + chrono::Duration::days(365))
+        } else {
+            active
+                .iter()
+                .filter_map(|b| match &b.lock_type {
+                    LockType::Schedule { lock_end_utc, .. } => Some(*lock_end_utc),
+                    LockType::Timer {
+                        remaining_monotonic_secs,
+                    } => Some(now_utc + chrono::Duration::seconds(*remaining_monotonic_secs as i64)),
+                    _ => None,
+                })
+                .max()
+        };
+
+        Self {
+            locked: true,
+            restricts_browsers,
+            blocked_exes,
+            blocked_window_titles,
+            allowed_browsers,
+            exempt_renderer_exes,
+            youtube,
+            remaining_monotonic_secs,
+            locked_until_utc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedState {
+    pub rules_version: u64,
+    #[serde(default)]
+    pub blocks: Vec<BlockProfile>,
+    pub last_checkpoint_utc: DateTime<Utc>,
+    pub last_checkpoint_monotonic_ms: u64,
+    pub last_sntp_verified_utc: Option<DateTime<Utc>>,
+    pub wall_clock_tampered: bool,
+    #[serde(default)]
+    pub fail_closed_tamper: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StateEnvelope {
+    version: u32,
+    state: PersistedState,
+    hmac_hex: String,
+}
+
+// Legacy v1 schema structures for seamless state.json migration without panicking
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyYoutubeRule {
+    mode: BlockMode,
+    #[serde(default)]
+    channel_ids: Vec<String>,
+    #[serde(default)]
+    handles: Vec<String>,
+    #[serde(default)]
+    block_home_feed: bool,
+    #[serde(default)]
+    block_shorts: bool,
+    #[serde(default)]
+    block_search: bool,
+    #[serde(default)]
+    block_embeds: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyLockRule {
+    id: String,
+    mode: BlockMode,
+    locked_until_utc: DateTime<Utc>,
+    remaining_monotonic_secs: u64,
+    #[serde(default)]
+    blocked_exes: Vec<String>,
+    #[serde(default)]
+    blocked_window_titles: Vec<String>,
+    #[serde(default)]
+    allowed_browsers: Vec<AllowedBrowser>,
+    #[serde(default)]
+    exempt_renderer_exes: Vec<ExemptRenderer>,
+    #[serde(default)]
+    youtube: Option<LegacyYoutubeRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyPersistedState {
+    rules_version: u64,
+    active_rule: Option<LegacyLockRule>,
+    last_checkpoint_utc: DateTime<Utc>,
+    last_checkpoint_monotonic_ms: u64,
+    last_sntp_verified_utc: Option<DateTime<Utc>>,
+    wall_clock_tampered: bool,
+    #[serde(default)]
+    fail_closed_tamper: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyStateEnvelope {
+    version: u32,
+    state: LegacyPersistedState,
+    hmac_hex: String,
+}
+
+#[derive(Debug, Error)]
+pub enum TransitionError {
+    #[error("cannot change block id while block is locked")]
+    IdChanged,
+    #[error("cannot change lock_type while block is locked")]
+    LockTypeChanged,
+    #[error("cannot weaken unlock_method while block is locked")]
+    WeakenedUnlockMethod,
+    #[error("cannot shorten locked_until_utc while lock is active")]
+    ShortenedUtcExpiry,
+    #[error("cannot decrease remaining_monotonic_secs while lock is active")]
+    ShortenedMonotonicSecs,
+    #[error("cannot relax schedule windows while schedule lock is active")]
+    RelaxedScheduleWindows,
+    #[error("cannot increase allowance daily_budget_secs or decrease used_today_secs while locked")]
+    RelaxedAllowance,
+    #[error("cannot relax routine work/cycle duration while routine lock is active")]
+    RelaxedRoutine,
+    #[error("cannot relax block mode from allowlist to blocklist while lock is active")]
+    RelaxedBlockMode,
+    #[error("cannot remove blocked executable '{0}' while lock is active")]
+    RemovedBlockedExe(String),
+    #[error("cannot remove blocked window title '{0}' while lock is active")]
+    RemovedBlockedWindowTitle(String),
+    #[error("cannot add allowed browser '{0}' while lock is active")]
+    AddedAllowedBrowser(String),
+    #[error("cannot expand allowed_user_data_dirs for '{0}' while lock is active")]
+    ExpandedUserDataDirs(String),
+    #[error("cannot add exempt_renderer_exes '{0}' while lock is active")]
+    AddedExemptRenderer(String),
+    #[error("cannot disable youtube enforcement while lock is active")]
+    RemovedYoutubeRule,
+    #[error("cannot relax youtube mode from allowlist to blocklist while lock is active")]
+    RelaxedYoutubeMode,
+    #[error("cannot disable youtube restriction '{0}' while lock is active")]
+    RelaxedYoutubeFlag(&'static str),
+    #[error("cannot add allowed youtube channel '{0}' in allowlist mode while lock is active")]
+    AddedYoutubeAllowlistEntry(String),
+    #[error("cannot remove blocked youtube channel '{0}' in blocklist mode while lock is active")]
+    RemovedYoutubeBlocklistEntry(String),
+    #[error("cannot delete, pause, or disable an active lock")]
+    AttemptedDeleteOrDisable,
+}
+
+fn lower_set<'a>(items: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    items.map(|s| s.trim().to_ascii_lowercase()).collect()
+}
+
+fn validate_unlock_method_transition(
+    curr: &UnlockMethod,
+    incoming: &UnlockMethod,
+) -> Result<(), TransitionError> {
+    if matches!(incoming, UnlockMethod::Unbreakable) {
+        return Ok(());
+    }
+    match (curr, incoming) {
+        (UnlockMethod::Unbreakable, _) => Err(TransitionError::WeakenedUnlockMethod),
+        (
+            UnlockMethod::RandomText { char_count: old_c },
+            UnlockMethod::RandomText { char_count: new_c },
+        ) => {
+            if new_c < old_c {
+                Err(TransitionError::WeakenedUnlockMethod)
+            } else {
+                Ok(())
+            }
+        }
+        (
+            UnlockMethod::Cooldown { wait_secs: old_w },
+            UnlockMethod::Cooldown { wait_secs: new_w },
+        ) => {
+            if new_w < old_w {
+                Err(TransitionError::WeakenedUnlockMethod)
+            } else {
+                Ok(())
+            }
+        }
+        (
+            UnlockMethod::Passcode {
+                salt_hex: old_s,
+                hash_hex: old_h,
+            },
+            UnlockMethod::Passcode {
+                salt_hex: new_s,
+                hash_hex: new_h,
+            },
+        ) => {
+            if old_s == new_s && old_h == new_h {
+                Ok(())
+            } else {
+                Err(TransitionError::WeakenedUnlockMethod)
+            }
+        }
+        _ => Err(TransitionError::WeakenedUnlockMethod),
+    }
+}
+
+fn validate_lock_type_transition(
+    curr: &LockType,
+    incoming: &LockType,
+) -> Result<(), TransitionError> {
+    match (curr, incoming) {
+        (
+            LockType::Timer {
+                remaining_monotonic_secs: old_rem,
+            },
+            LockType::Timer {
+                remaining_monotonic_secs: new_rem,
+            },
+        ) => {
+            if *new_rem == 0 {
+                return Err(TransitionError::AttemptedDeleteOrDisable);
+            }
+            if *new_rem < *old_rem {
+                return Err(TransitionError::ShortenedMonotonicSecs);
+            }
+            Ok(())
+        }
+        (
+            LockType::Schedule {
+                windows: old_w,
+                lock_end_utc: old_end,
+            },
+            LockType::Schedule {
+                windows: new_w,
+                lock_end_utc: new_end,
+            },
+        ) => {
+            if *new_end < *old_end {
+                return Err(TransitionError::ShortenedUtcExpiry);
+            }
+            // Existing windows must remain intact (new windows may be added unless old was empty/always-on)
+            for ow in old_w {
+                if !new_w.contains(ow) {
+                    return Err(TransitionError::RelaxedScheduleWindows);
+                }
+            }
+            if old_w.is_empty() && !new_w.is_empty() {
+                return Err(TransitionError::RelaxedScheduleWindows);
+            }
+            Ok(())
+        }
+        (
+            LockType::Allowance {
+                daily_budget_secs: old_budget,
+                used_today_secs: old_used,
+                ..
+            },
+            LockType::Allowance {
+                daily_budget_secs: new_budget,
+                used_today_secs: new_used,
+                ..
+            },
+        ) => {
+            if *new_budget > *old_budget || *new_used < *old_used {
+                return Err(TransitionError::RelaxedAllowance);
+            }
+            Ok(())
+        }
+        (
+            LockType::Routine {
+                work_secs: old_work,
+                break_secs: old_break,
+                remaining_cycles: old_cycles,
+                in_break: old_in_break,
+                phase_remaining_secs: old_phase,
+            },
+            LockType::Routine {
+                work_secs: new_work,
+                break_secs: new_break,
+                remaining_cycles: new_cycles,
+                in_break: new_in_break,
+                phase_remaining_secs: new_phase,
+            },
+        ) => {
+            if *new_work < *old_work
+                || *new_break > *old_break
+                || *new_cycles < *old_cycles
+                || *new_in_break != *old_in_break
+                || (!*old_in_break && *new_phase < *old_phase)
+                || (*old_in_break && *new_phase > *old_phase)
+            {
+                return Err(TransitionError::RelaxedRoutine);
+            }
+            Ok(())
+        }
+        _ => Err(TransitionError::LockTypeChanged),
+    }
+}
+
+pub fn validate_block_rule_transition(
+    curr: &BlockRule,
+    incoming: &BlockRule,
+) -> Result<(), TransitionError> {
+    if curr.mode == BlockMode::Allowlist && incoming.mode == BlockMode::Blocklist {
+        return Err(TransitionError::RelaxedBlockMode);
+    }
+
+    let new_exes = lower_set(incoming.blocked_exes.iter().map(String::as_str));
+    for old in &curr.blocked_exes {
+        if !new_exes.contains(&old.trim().to_ascii_lowercase()) {
+            return Err(TransitionError::RemovedBlockedExe(old.clone()));
+        }
+    }
+
+    let new_titles = lower_set(incoming.blocked_window_titles.iter().map(String::as_str));
+    for old in &curr.blocked_window_titles {
+        if !new_titles.contains(&old.trim().to_ascii_lowercase()) {
+            return Err(TransitionError::RemovedBlockedWindowTitle(old.clone()));
+        }
+    }
+
+    for new_b in &incoming.allowed_browsers {
+        let old_b = curr
+            .allowed_browsers
+            .iter()
+            .find(|b| b.exe.eq_ignore_ascii_case(&new_b.exe) && b.engine == new_b.engine);
+        let Some(old_b) = old_b else {
+            return Err(TransitionError::AddedAllowedBrowser(new_b.exe.clone()));
+        };
+        let old_dirs = lower_set(old_b.allowed_user_data_dirs.iter().map(String::as_str));
+        for dir in &new_b.allowed_user_data_dirs {
+            if !old_dirs.contains(&dir.trim().to_ascii_lowercase()) {
+                return Err(TransitionError::ExpandedUserDataDirs(new_b.exe.clone()));
+            }
+        }
+    }
+
+    let old_exempts = lower_set(curr.exempt_renderer_exes.iter().map(|e| e.exe.as_str()));
+    for new_e in &incoming.exempt_renderer_exes {
+        if !old_exempts.contains(&new_e.exe.trim().to_ascii_lowercase()) {
+            return Err(TransitionError::AddedExemptRenderer(new_e.exe.clone()));
+        }
+    }
+
+    match (&curr.youtube, &incoming.youtube) {
+        (Some(_), None) => return Err(TransitionError::RemovedYoutubeRule),
+        (Some(old_yt), Some(new_yt)) => {
+            if old_yt.mode == BlockMode::Allowlist && new_yt.mode == BlockMode::Blocklist {
+                return Err(TransitionError::RelaxedYoutubeMode);
+            }
+            if old_yt.block_home_feed && !new_yt.block_home_feed {
+                return Err(TransitionError::RelaxedYoutubeFlag("block_home_feed"));
+            }
+            if old_yt.block_shorts && !new_yt.block_shorts {
+                return Err(TransitionError::RelaxedYoutubeFlag("block_shorts"));
+            }
+            if old_yt.block_search && !new_yt.block_search {
+                return Err(TransitionError::RelaxedYoutubeFlag("block_search"));
+            }
+            if old_yt.block_embeds && !new_yt.block_embeds {
+                return Err(TransitionError::RelaxedYoutubeFlag("block_embeds"));
+            }
+            if old_yt.block_live && !new_yt.block_live {
+                return Err(TransitionError::RelaxedYoutubeFlag("block_live"));
+            }
+
+            if old_yt.mode == BlockMode::Allowlist {
+                let old_ids = lower_set(old_yt.channel_ids.iter().map(String::as_str));
+                for id in &new_yt.channel_ids {
+                    if !old_ids.contains(&id.trim().to_ascii_lowercase()) {
+                        return Err(TransitionError::AddedYoutubeAllowlistEntry(id.clone()));
+                    }
+                }
+                let old_handles = lower_set(old_yt.handles.iter().map(String::as_str));
+                for h in &new_yt.handles {
+                    if !old_handles.contains(&h.trim().to_ascii_lowercase()) {
+                        return Err(TransitionError::AddedYoutubeAllowlistEntry(h.clone()));
+                    }
+                }
+            } else {
+                let new_ids = lower_set(new_yt.channel_ids.iter().map(String::as_str));
+                for id in &old_yt.channel_ids {
+                    if !new_ids.contains(&id.trim().to_ascii_lowercase()) {
+                        return Err(TransitionError::RemovedYoutubeBlocklistEntry(id.clone()));
+                    }
+                }
+                let new_handles = lower_set(new_yt.handles.iter().map(String::as_str));
+                for h in &old_yt.handles {
+                    if !new_handles.contains(&h.trim().to_ascii_lowercase()) {
+                        return Err(TransitionError::RemovedYoutubeBlocklistEntry(h.clone()));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+/// Validates that `incoming` is permitted given `current` block state.
+/// While a block is locked, it cannot be weakened, disabled, deleted, or have its `UnlockMethod`
+/// made easier; only extending duration or adding stricter targets is allowed.
+pub fn validate_rule_transition(
+    current: Option<&BlockProfile>,
+    incoming: &BlockProfile,
+    now_utc: DateTime<Utc>,
+) -> Result<(), TransitionError> {
+    let Some(curr) = current else {
+        return Ok(());
+    };
+    if !curr.is_locked_at(now_utc) {
+        return Ok(());
+    }
+    if !incoming.enabled {
+        return Err(TransitionError::AttemptedDeleteOrDisable);
+    }
+    if curr.id != incoming.id {
+        return Err(TransitionError::IdChanged);
+    }
+
+    validate_unlock_method_transition(&curr.unlock_method, &incoming.unlock_method)?;
+    validate_lock_type_transition(&curr.lock_type, &incoming.lock_type)?;
+    validate_block_rule_transition(&curr.rule, &incoming.rule)?;
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum StateLoadOutcome {
+    NotInitialized,
+    Loaded(PersistedState),
+    Tampered(String),
+}
+
+/// Persists `PersistedState` atomically with an HMAC-SHA256 keyed by a DPAPI-protected secret.
+pub struct StateStore<P: DataProtector> {
+    state_path: PathBuf,
+    key_path: PathBuf,
+    protector: P,
+}
+
+impl<P: DataProtector> StateStore<P> {
+    pub fn new(state_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>, protector: P) -> Self {
+        Self {
+            state_path: state_path.into(),
+            key_path: key_path.into(),
+            protector,
+        }
+    }
+
+    fn load_or_create_key(&self) -> io::Result<Vec<u8>> {
+        if self.key_path.exists() {
+            let sealed = fs::read(&self.key_path)?;
+            return self.protector.unprotect(&sealed);
+        }
+        if let Some(parent) = self.key_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut key = vec![0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        let sealed = self.protector.protect(&key)?;
+        atomic_write_bytes(&self.key_path, &sealed)?;
+        Ok(key)
+    }
+
+    pub fn load(&self) -> StateLoadOutcome {
+        if !self.state_path.exists() {
+            return StateLoadOutcome::NotInitialized;
+        }
+        if !self.key_path.exists() {
+            return StateLoadOutcome::Tampered(
+                "state.json exists but DPAPI key file is missing".to_string(),
+            );
+        }
+        let sealed_key = match fs::read(&self.key_path) {
+            Ok(b) => b,
+            Err(e) => return StateLoadOutcome::Tampered(format!("failed reading key file: {e}")),
+        };
+        let key = match self.protector.unprotect(&sealed_key) {
+            Ok(k) => k,
+            Err(e) => return StateLoadOutcome::Tampered(format!("DPAPI unprotect failed: {e}")),
+        };
+        let raw = match fs::read(&self.state_path) {
+            Ok(b) => b,
+            Err(e) => return StateLoadOutcome::Tampered(format!("failed reading state.json: {e}")),
+        };
+
+        #[derive(Deserialize)]
+        struct VersionPeek {
+            version: u32,
+        }
+        let peek: VersionPeek = match serde_json::from_slice(&raw) {
+            Ok(p) => p,
+            Err(e) => return StateLoadOutcome::Tampered(format!("corrupt state.json: {e}")),
+        };
+
+        if peek.version == 1 {
+            let legacy: LegacyStateEnvelope = match serde_json::from_slice(&raw) {
+                Ok(env) => env,
+                Err(e) => return StateLoadOutcome::Tampered(format!("corrupt v1 state.json: {e}")),
+            };
+            let canonical = match serde_json::to_vec(&legacy.state) {
+                Ok(b) => b,
+                Err(e) => return StateLoadOutcome::Tampered(format!("serialize error: {e}")),
+            };
+            if !verify_state_hmac(&key, &canonical, &legacy.hmac_hex) {
+                return StateLoadOutcome::Tampered(
+                    "state.json HMAC verification failed (possible tampering)".to_string(),
+                );
+            }
+            let blocks = legacy
+                .state
+                .active_rule
+                .map(|r| {
+                    vec![BlockProfile {
+                        id: r.id.clone(),
+                        name: r.id,
+                        enabled: r.remaining_monotonic_secs > 0,
+                        rule: BlockRule {
+                            mode: r.mode,
+                            blocked_exes: r.blocked_exes,
+                            blocked_window_titles: r.blocked_window_titles,
+                            allowed_browsers: r.allowed_browsers,
+                            exempt_renderer_exes: r.exempt_renderer_exes,
+                            youtube: r.youtube.map(|yt| YoutubeRule {
+                                mode: yt.mode,
+                                channel_ids: yt.channel_ids,
+                                handles: yt.handles,
+                                block_home_feed: yt.block_home_feed,
+                                block_shorts: yt.block_shorts,
+                                block_search: yt.block_search,
+                                block_embeds: yt.block_embeds,
+                                block_live: false,
+                            }),
+                        },
+                        lock_type: LockType::Timer {
+                            remaining_monotonic_secs: r.remaining_monotonic_secs,
+                        },
+                        unlock_method: UnlockMethod::Unbreakable,
+                    }]
+                })
+                .unwrap_or_default();
+
+            return StateLoadOutcome::Loaded(PersistedState {
+                rules_version: legacy.state.rules_version,
+                blocks,
+                last_checkpoint_utc: legacy.state.last_checkpoint_utc,
+                last_checkpoint_monotonic_ms: legacy.state.last_checkpoint_monotonic_ms,
+                last_sntp_verified_utc: legacy.state.last_sntp_verified_utc,
+                wall_clock_tampered: legacy.state.wall_clock_tampered,
+                fail_closed_tamper: legacy.state.fail_closed_tamper,
+            });
+        }
+
+        let envelope: StateEnvelope = match serde_json::from_slice(&raw) {
+            Ok(env) => env,
+            Err(e) => return StateLoadOutcome::Tampered(format!("corrupt state.json: {e}")),
+        };
+        let canonical_state = match serde_json::to_vec(&envelope.state) {
+            Ok(b) => b,
+            Err(e) => return StateLoadOutcome::Tampered(format!("serialize error: {e}")),
+        };
+        if !verify_state_hmac(&key, &canonical_state, &envelope.hmac_hex) {
+            return StateLoadOutcome::Tampered(
+                "state.json HMAC verification failed (possible tampering)".to_string(),
+            );
+        }
+        StateLoadOutcome::Loaded(envelope.state)
+    }
+
+    pub fn save(&self, state: &PersistedState) -> io::Result<()> {
+        if let Some(parent) = self.state_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let key = self.load_or_create_key()?;
+        let canonical_state = serde_json::to_vec(state)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let hmac_hex = compute_state_hmac(&key, &canonical_state);
+        let envelope = StateEnvelope {
+            version: 2,
+            state: state.clone(),
+            hmac_hex,
+        };
+        let bytes = serde_json::to_vec_pretty(&envelope)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write_bytes(&self.state_path, &bytes)
+    }
+}
+
+fn atomic_write_bytes(target: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp_name = format!(
+        "{}.tmp",
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("state")
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, target)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    struct MockProtector;
+    impl DataProtector for MockProtector {
+        fn protect(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(plaintext.iter().map(|b| b ^ 0xA5).collect())
+        }
+        fn unprotect(&self, ciphertext: &[u8]) -> io::Result<Vec<u8>> {
+            Ok(ciphertext.iter().map(|b| b ^ 0xA5).collect())
+        }
+    }
+
+    fn sample_block() -> BlockProfile {
+        BlockProfile {
+            id: "study-lock".into(),
+            name: "Study Lock".into(),
+            enabled: true,
+            rule: BlockRule {
+                mode: BlockMode::Allowlist,
+                blocked_exes: vec!["valorant.exe".into(), "taskmgr.exe".into()],
+                blocked_window_titles: vec!["Registry Editor".into()],
+                allowed_browsers: vec![AllowedBrowser {
+                    exe: "zen.exe".into(),
+                    engine: BrowserEngine::Gecko,
+                    allowed_user_data_dirs: vec![],
+                }],
+                exempt_renderer_exes: vec![ExemptRenderer {
+                    exe: "obsidian.exe".into(),
+                    original_filename: None,
+                    path_contains: None,
+                }],
+                youtube: Some(YoutubeRule {
+                    mode: BlockMode::Allowlist,
+                    channel_ids: vec!["UCxxxxxxxxxxxxxxxxxxxxxx".into()],
+                    handles: vec!["@examplechannel".into()],
+                    block_home_feed: true,
+                    block_shorts: true,
+                    block_search: true,
+                    block_embeds: true,
+                    block_live: false,
+                }),
+            },
+            lock_type: LockType::Timer {
+                remaining_monotonic_secs: 7200,
+            },
+            unlock_method: UnlockMethod::RandomText { char_count: 24 },
+        }
+    }
+
+    #[test]
+    fn lock_immutability_rejects_shorten_delete_and_relaxation() {
+        let now = Utc::now();
+        let base = sample_block();
+
+        // Shortening duration fails
+        let mut shortened = base.clone();
+        shortened.lock_type = LockType::Timer {
+            remaining_monotonic_secs: 3600,
+        };
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &shortened, now),
+            Err(TransitionError::ShortenedMonotonicSecs)
+        ));
+
+        // Disabling fails
+        let mut disabled = base.clone();
+        disabled.enabled = false;
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &disabled, now),
+            Err(TransitionError::AttemptedDeleteOrDisable)
+        ));
+
+        // Weakening unlock method fails (shorter random text or switching to cooldown)
+        let mut easier = base.clone();
+        easier.unlock_method = UnlockMethod::RandomText { char_count: 8 };
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &easier, now),
+            Err(TransitionError::WeakenedUnlockMethod)
+        ));
+        let mut cooldown = base.clone();
+        cooldown.unlock_method = UnlockMethod::Cooldown { wait_secs: 60 };
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &cooldown, now),
+            Err(TransitionError::WeakenedUnlockMethod)
+        ));
+
+        // Upgrading unlock method to Unbreakable succeeds
+        let mut harder = base.clone();
+        harder.unlock_method = UnlockMethod::Unbreakable;
+        assert!(validate_rule_transition(Some(&base), &harder, now).is_ok());
+
+        // Removing blocked exe fails
+        let mut removed_exe = base.clone();
+        removed_exe.rule.blocked_exes.pop();
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &removed_exe, now),
+            Err(TransitionError::RemovedBlockedExe(_))
+        ));
+
+        // Adding channel to allowlist fails
+        let mut relaxed_yt = base.clone();
+        relaxed_yt
+            .rule
+            .youtube
+            .as_mut()
+            .unwrap()
+            .channel_ids
+            .push("UCnewchannel".into());
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &relaxed_yt, now),
+            Err(TransitionError::AddedYoutubeAllowlistEntry(_))
+        ));
+
+        // Extending duration and adding blocked exe succeeds
+        let mut extended = base.clone();
+        extended.lock_type = LockType::Timer {
+            remaining_monotonic_secs: 10_800,
+        };
+        extended.rule.blocked_exes.push("steam.exe".into());
+        assert!(validate_rule_transition(Some(&base), &extended, now).is_ok());
+    }
+
+    #[test]
+    fn multi_block_union_merges_unbreakable_shorts_and_allowlist_study_block() {
+        let now = Utc::now();
+        let shorts_block = BlockProfile {
+            id: "no-shorts".into(),
+            name: "No Shorts".into(),
+            enabled: true,
+            rule: BlockRule {
+                mode: BlockMode::Blocklist,
+                blocked_exes: vec!["tiktok.exe".into()],
+                blocked_window_titles: vec![],
+                allowed_browsers: vec![],
+                exempt_renderer_exes: vec![],
+                youtube: Some(YoutubeRule {
+                    mode: BlockMode::Blocklist,
+                    channel_ids: vec!["UCblocked1234567890".into()],
+                    handles: vec![],
+                    block_home_feed: false,
+                    block_shorts: true,
+                    block_search: false,
+                    block_embeds: false,
+                    block_live: true,
+                }),
+            },
+            lock_type: LockType::Timer {
+                remaining_monotonic_secs: 3600,
+            },
+            unlock_method: UnlockMethod::Unbreakable,
+        };
+
+        let mut study_block = sample_block();
+        study_block.rule.youtube.as_mut().unwrap().block_shorts = false;
+        study_block
+            .rule
+            .youtube
+            .as_mut()
+            .unwrap()
+            .channel_ids
+            .push("UCblocked1234567890".into());
+
+        let eff = EffectiveRule::compute_union(&[shorts_block.clone(), study_block], now, false);
+        assert!(eff.locked);
+        assert!(eff.restricts_browsers);
+        assert_eq!(eff.allowed_browsers.len(), 1);
+        assert_eq!(eff.allowed_browsers[0].exe, "zen.exe");
+        assert!(eff.blocked_exes.iter().any(|e| e == "tiktok.exe"));
+        assert!(eff.blocked_exes.iter().any(|e| e == "valorant.exe"));
+
+        let yt = eff.youtube.expect("effective youtube rule");
+        assert_eq!(yt.mode, BlockMode::Allowlist);
+        assert!(yt.block_shorts);
+        assert!(yt.block_home_feed);
+        assert!(yt.block_live);
+        // Blocked channel subtracted from allowlist
+        assert_eq!(yt.channel_ids, vec!["UCxxxxxxxxxxxxxxxxxxxxxx"]);
+
+        // If study block is unlocked/disabled, Unbreakable shorts block stays active without killing zen.exe
+        let eff_after = EffectiveRule::compute_union(&[shorts_block], now, false);
+        assert!(eff_after.locked);
+        assert!(!eff_after.restricts_browsers);
+        assert!(eff_after.youtube.as_ref().unwrap().block_shorts);
+        assert!(eff_after.youtube.as_ref().unwrap().block_live);
+    }
+
+    #[test]
+    fn schedule_window_evaluates_weekday_and_overnight_windows() {
+        let win = ScheduleWindow {
+            days: vec![Weekday::Mon, Weekday::Wed],
+            start_hhmm: "09:00".into(),
+            end_hhmm: "17:00".into(),
+        };
+        // 2026-12-07 is a Monday
+        let mon_10am = Utc.with_ymd_and_hms(2026, 12, 7, 10, 0, 0).unwrap();
+        let mon_18pm = Utc.with_ymd_and_hms(2026, 12, 7, 18, 0, 0).unwrap();
+        let tue_10am = Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap();
+        assert!(win.matches(mon_10am));
+        assert!(!win.matches(mon_18pm));
+        assert!(!win.matches(tue_10am));
+
+        let overnight = ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "22:00".into(),
+            end_hhmm: "06:00".into(),
+        };
+        let mon_23pm = Utc.with_ymd_and_hms(2026, 12, 7, 23, 0, 0).unwrap();
+        let tue_05am = Utc.with_ymd_and_hms(2026, 12, 8, 5, 0, 0).unwrap();
+        let tue_07am = Utc.with_ymd_and_hms(2026, 12, 8, 7, 0, 0).unwrap();
+        assert!(overnight.matches(mon_23pm));
+        assert!(overnight.matches(tue_05am));
+        assert!(!overnight.matches(tue_07am));
+
+        let block = BlockProfile {
+            id: "work-sched".into(),
+            name: "Work Schedule".into(),
+            enabled: true,
+            rule: BlockRule::default(),
+            lock_type: LockType::Schedule {
+                windows: vec![win],
+                lock_end_utc: Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap(),
+            },
+            unlock_method: UnlockMethod::Unbreakable,
+        };
+        assert!(block.is_locked_at(mon_18pm));
+        assert!(block.is_actively_blocking(mon_10am));
+        assert!(!block.is_actively_blocking(mon_18pm));
+    }
+
+    #[test]
+    fn state_store_detects_tampering_and_migrates_v1_state() {
+        let dir = std::env::temp_dir().join(format!("deadbolt_test_{}", rand::random::<u64>()));
+        let store = StateStore::new(dir.join("state.json"), dir.join("state.key.dpapi"), MockProtector);
+        let state = PersistedState {
+            rules_version: 1,
+            blocks: vec![sample_block()],
+            last_checkpoint_utc: Utc::now(),
+            last_checkpoint_monotonic_ms: 10_000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+        };
+        store.save(&state).unwrap();
+        assert!(matches!(store.load(), StateLoadOutcome::Loaded(_)));
+
+        // Tamper with state.json
+        let raw = fs::read_to_string(dir.join("state.json")).unwrap();
+        let tampered = raw.replace("7200", "1");
+        fs::write(dir.join("state.json"), tampered).unwrap();
+        assert!(matches!(store.load(), StateLoadOutcome::Tampered(_)));
+
+        // Verify v1 legacy envelope loads and migrates cleanly without panicking
+        let key = MockProtector
+            .unprotect(&fs::read(dir.join("state.key.dpapi")).unwrap())
+            .unwrap();
+        let v1_state = LegacyPersistedState {
+            rules_version: 2,
+            active_rule: Some(LegacyLockRule {
+                id: "legacy-study".into(),
+                mode: BlockMode::Allowlist,
+                locked_until_utc: Utc::now() + Duration::hours(1),
+                remaining_monotonic_secs: 3600,
+                blocked_exes: vec!["steam.exe".into()],
+                blocked_window_titles: vec![],
+                allowed_browsers: vec![],
+                exempt_renderer_exes: vec![],
+                youtube: None,
+            }),
+            last_checkpoint_utc: Utc::now(),
+            last_checkpoint_monotonic_ms: 10_000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+        };
+        let v1_bytes = serde_json::to_vec(&v1_state).unwrap();
+        let v1_env = LegacyStateEnvelope {
+            version: 1,
+            state: v1_state,
+            hmac_hex: compute_state_hmac(&key, &v1_bytes),
+        };
+        fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec_pretty(&v1_env).unwrap(),
+        )
+        .unwrap();
+        match store.load() {
+            StateLoadOutcome::Loaded(migrated) => {
+                assert_eq!(migrated.blocks.len(), 1);
+                assert_eq!(migrated.blocks[0].id, "legacy-study");
+                assert!(migrated.blocks[0].is_locked_at(Utc::now()));
+            }
+            other => panic!("expected migrated v1 state, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

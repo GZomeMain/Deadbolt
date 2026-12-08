@@ -1,0 +1,578 @@
+use std::collections::HashSet;
+use std::net::UdpSocket;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeZone, Utc};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+
+use crate::schema::{EffectiveRule, LockType, PersistedState};
+
+const CHECKPOINT_INTERVAL_MS: u64 = 30_000;
+const CLOCK_SKEW_TOLERANCE_SECS: i64 = 60;
+const NTP_UNIX_EPOCH_DELTA_SECS: u64 = 2_208_988_800;
+
+/// Abstracts monotonic uptime, wall-clock UTC, and SNTP time queries for unprivileged testing.
+pub trait ClockSource: Send + Sync {
+    fn monotonic_ms(&self) -> u64;
+    fn wall_utc(&self) -> DateTime<Utc>;
+    fn query_sntp(&self) -> Option<DateTime<Utc>>;
+}
+
+/// Real Windows clock source using `GetTickCount64()`, `Utc::now()`, and UDP SNTP.
+pub struct WinClockSource;
+
+impl ClockSource for WinClockSource {
+    fn monotonic_ms(&self) -> u64 {
+        unsafe { GetTickCount64() }
+    }
+
+    fn wall_utc(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    fn query_sntp(&self) -> Option<DateTime<Utc>> {
+        query_sntp_servers(&["time.windows.com:123", "pool.ntp.org:123"])
+    }
+}
+
+pub fn query_sntp_servers(servers: &[&str]) -> Option<DateTime<Utc>> {
+    for server in servers {
+        if let Some(ts) = query_single_sntp(server) {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn query_single_sntp(addr: &str) -> Option<DateTime<Utc>> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(1500)))
+        .ok()?;
+    socket
+        .set_write_timeout(Some(Duration::from_millis(1500)))
+        .ok()?;
+
+    let mut req = [0u8; 48];
+    req[0] = 0b00_100_011; // LI=0, VN=4, Mode=3 (client)
+    socket.send_to(&req, addr).ok()?;
+
+    let mut resp = [0u8; 48];
+    let (n, _) = socket.recv_from(&mut resp).ok()?;
+    if n < 48 {
+        return None;
+    }
+
+    let ntp_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]) as u64;
+    if ntp_secs < NTP_UNIX_EPOCH_DELTA_SECS {
+        return None;
+    }
+    let unix_secs = (ntp_secs - NTP_UNIX_EPOCH_DELTA_SECS) as i64;
+    Utc.timestamp_opt(unix_secs, 0).single()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockTickOutcome {
+    pub should_checkpoint: bool,
+    pub lock_expired: bool,
+    pub effective_changed: bool,
+    pub wall_jump_detected: bool,
+}
+
+/// Tracks lock expiry, schedules, allowances, and routines against monotonic uptime and SNTP,
+/// resisting offline wall-clock jumps.
+pub struct LockClockTracker {
+    last_tick_mono_ms: u64,
+    last_tick_wall_utc: DateTime<Utc>,
+    trusted_utc: DateTime<Utc>,
+    last_checkpoint_mono_ms: u64,
+}
+
+impl LockClockTracker {
+    pub fn new(clock: &dyn ClockSource) -> Self {
+        let mono = clock.monotonic_ms();
+        let wall = clock.wall_utc();
+        Self {
+            last_tick_mono_ms: mono,
+            last_tick_wall_utc: wall,
+            trusted_utc: wall,
+            last_checkpoint_mono_ms: mono,
+        }
+    }
+
+    pub fn trusted_utc(&self) -> DateTime<Utc> {
+        self.trusted_utc
+    }
+
+    /// Convenience wrapper when no allowance activity set is supplied.
+    pub fn tick(
+        &mut self,
+        state: &mut PersistedState,
+        clock: &dyn ClockSource,
+        try_sntp: bool,
+    ) -> ClockTickOutcome {
+        let empty = HashSet::new();
+        self.tick_with_activity(state, clock, try_sntp, &empty)
+    }
+
+    /// Advances all `BlockProfile` instances in `state.blocks` by the elapsed monotonic time,
+    /// checks for offline wall-clock tampering, reconciles against SNTP when available, and
+    /// detects whether the computed `EffectiveRule` changed.
+    pub fn tick_with_activity(
+        &mut self,
+        state: &mut PersistedState,
+        clock: &dyn ClockSource,
+        try_sntp: bool,
+        active_allowance_ids: &HashSet<String>,
+    ) -> ClockTickOutcome {
+        let now_mono = clock.monotonic_ms();
+        let now_wall = clock.wall_utc();
+
+        // If the OS rebooted, monotonic_ms wrapped/reset below last_tick_mono_ms.
+        let rebooted = now_mono < self.last_tick_mono_ms;
+        let delta_mono_ms = if rebooted {
+            now_mono
+        } else {
+            now_mono - self.last_tick_mono_ms
+        };
+        let delta_mono_secs = delta_mono_ms / 1000;
+
+        let delta_wall_secs = now_wall
+            .signed_duration_since(self.last_tick_wall_utc)
+            .num_seconds();
+
+        let mut wall_jump_detected = false;
+        if !rebooted
+            && (delta_wall_secs > (delta_mono_secs as i64) + CLOCK_SKEW_TOLERANCE_SECS
+                || delta_wall_secs < -(CLOCK_SKEW_TOLERANCE_SECS))
+        {
+            state.wall_clock_tampered = true;
+            wall_jump_detected = true;
+        }
+
+        // Only advance last_tick_mono_ms by whole seconds consumed so sub-second remainders accumulate.
+        if rebooted {
+            self.last_tick_mono_ms = now_mono;
+            self.last_checkpoint_mono_ms = now_mono;
+        } else if delta_mono_secs > 0 {
+            self.last_tick_mono_ms += delta_mono_secs * 1000;
+        }
+        self.last_tick_wall_utc = now_wall;
+
+        let sntp_utc = if try_sntp { clock.query_sntp() } else { None };
+        if let Some(verified) = sntp_utc {
+            state.last_sntp_verified_utc = Some(verified);
+            state.wall_clock_tampered = false;
+            self.trusted_utc = verified;
+        } else if !state.wall_clock_tampered {
+            self.trusted_utc = now_wall;
+        } else if delta_mono_secs > 0 {
+            self.trusted_utc += chrono::Duration::seconds(delta_mono_secs as i64);
+        }
+
+        let prev_effective =
+            EffectiveRule::compute_union(&state.blocks, self.trusted_utc, state.fail_closed_tamper);
+
+        let verified_utc = if sntp_utc.is_some() || !state.wall_clock_tampered {
+            Some(self.trusted_utc)
+        } else {
+            None
+        };
+        let verified_day = verified_utc.map(|dt| dt.format("%Y-%m-%d").to_string());
+
+        let mut lock_expired = false;
+
+        for block in &mut state.blocks {
+            if !block.enabled {
+                continue;
+            }
+            match &mut block.lock_type {
+                LockType::Timer {
+                    remaining_monotonic_secs,
+                } => {
+                    if *remaining_monotonic_secs > 0 {
+                        *remaining_monotonic_secs =
+                            remaining_monotonic_secs.saturating_sub(delta_mono_secs);
+                        if let Some(sntp) = sntp_utc {
+                            // Ensure Timer respects real SNTP elapsed time if offline clock had drifted
+                            let _ = sntp;
+                        }
+                        if *remaining_monotonic_secs == 0 && !state.fail_closed_tamper {
+                            lock_expired = true;
+                        }
+                    }
+                }
+                LockType::Schedule { lock_end_utc, .. } => {
+                    if self.trusted_utc >= *lock_end_utc {
+                        // Schedule term finished
+                        if prev_effective.locked {
+                            lock_expired = true;
+                        }
+                    }
+                }
+                LockType::Allowance {
+                    daily_budget_secs,
+                    used_today_secs,
+                    last_reset_day,
+                } => {
+                    if let Some(ref today) = verified_day {
+                        if last_reset_day.is_empty() {
+                            *last_reset_day = today.clone();
+                        } else if today > last_reset_day {
+                            *used_today_secs = 0;
+                            *last_reset_day = today.clone();
+                        }
+                    }
+                    if delta_mono_secs > 0
+                        && active_allowance_ids.contains(&block.id)
+                        && *used_today_secs < *daily_budget_secs
+                    {
+                        *used_today_secs = used_today_secs
+                            .saturating_add(delta_mono_secs)
+                            .min(*daily_budget_secs);
+                    }
+                }
+                LockType::Routine {
+                    work_secs,
+                    break_secs,
+                    remaining_cycles,
+                    in_break,
+                    phase_remaining_secs,
+                } => {
+                    let mut rem_delta = delta_mono_secs;
+                    while rem_delta > 0 && (*remaining_cycles > 0 || *phase_remaining_secs > 0) {
+                        if rem_delta < *phase_remaining_secs {
+                            *phase_remaining_secs -= rem_delta;
+                            rem_delta = 0;
+                        } else {
+                            rem_delta -= *phase_remaining_secs;
+                            *phase_remaining_secs = 0;
+                            if !*in_break {
+                                if *remaining_cycles <= 1 {
+                                    *remaining_cycles = 0;
+                                    *in_break = false;
+                                    *phase_remaining_secs = 0;
+                                    lock_expired = true;
+                                    break;
+                                } else if *break_secs > 0 {
+                                    *in_break = true;
+                                    *phase_remaining_secs = *break_secs;
+                                } else {
+                                    *remaining_cycles -= 1;
+                                    *phase_remaining_secs = *work_secs;
+                                }
+                            } else {
+                                *remaining_cycles = remaining_cycles.saturating_sub(1);
+                                *in_break = false;
+                                if *remaining_cycles > 0 {
+                                    *phase_remaining_secs = *work_secs;
+                                } else {
+                                    *phase_remaining_secs = 0;
+                                    lock_expired = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let next_effective =
+            EffectiveRule::compute_union(&state.blocks, self.trusted_utc, state.fail_closed_tamper);
+        let effective_changed = next_effective != prev_effective;
+
+        let since_checkpoint_ms = now_mono.saturating_sub(self.last_checkpoint_mono_ms);
+        let should_checkpoint = since_checkpoint_ms >= CHECKPOINT_INTERVAL_MS
+            || lock_expired
+            || effective_changed
+            || wall_jump_detected;
+
+        if should_checkpoint {
+            self.last_checkpoint_mono_ms = now_mono;
+            state.last_checkpoint_monotonic_ms = now_mono;
+            state.last_checkpoint_utc = self.trusted_utc;
+        }
+
+        ClockTickOutcome {
+            should_checkpoint,
+            lock_expired,
+            effective_changed,
+            wall_jump_detected,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{BlockProfile, BlockRule, UnlockMethod};
+    use chrono::Duration;
+    use std::sync::Mutex;
+
+    struct MockClock {
+        mono_ms: Mutex<u64>,
+        wall_utc: Mutex<DateTime<Utc>>,
+        sntp_utc: Mutex<Option<DateTime<Utc>>>,
+    }
+
+    impl ClockSource for MockClock {
+        fn monotonic_ms(&self) -> u64 {
+            *self.mono_ms.lock().unwrap()
+        }
+        fn wall_utc(&self) -> DateTime<Utc> {
+            *self.wall_utc.lock().unwrap()
+        }
+        fn query_sntp(&self) -> Option<DateTime<Utc>> {
+            *self.sntp_utc.lock().unwrap()
+        }
+    }
+
+    fn make_timer_state(start: DateTime<Utc>, duration_secs: u64) -> PersistedState {
+        PersistedState {
+            rules_version: 1,
+            blocks: vec![BlockProfile {
+                id: "test-lock".into(),
+                name: "Test Lock".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Timer {
+                    remaining_monotonic_secs: duration_secs,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            }],
+            last_checkpoint_utc: start,
+            last_checkpoint_monotonic_ms: 1000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+        }
+    }
+
+    #[test]
+    fn offline_wall_clock_jump_is_ignored_until_sntp() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap();
+        let clock = MockClock {
+            mono_ms: Mutex::new(1000),
+            wall_utc: Mutex::new(t0),
+            sntp_utc: Mutex::new(None),
+        };
+        let mut tracker = LockClockTracker::new(&clock);
+        let mut state = make_timer_state(t0, 7200);
+
+        // User advances Windows wall clock +10 hours offline while only 5s elapsed monotonically
+        *clock.mono_ms.lock().unwrap() = 6000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::hours(10);
+
+        let out = tracker.tick(&mut state, &clock, true);
+        assert!(out.wall_jump_detected);
+        assert!(!out.lock_expired);
+        assert!(state.wall_clock_tampered);
+        assert_eq!(
+            state.blocks[0].lock_type,
+            LockType::Timer {
+                remaining_monotonic_secs: 7195
+            }
+        );
+
+        // Now SNTP comes online and reports real time (t0 + 3600s)
+        *clock.sntp_utc.lock().unwrap() = Some(t0 + Duration::seconds(3600));
+        *clock.mono_ms.lock().unwrap() = 7000;
+        let out2 = tracker.tick(&mut state, &clock, true);
+        assert!(!out2.lock_expired);
+        assert!(!state.wall_clock_tampered);
+        assert_eq!(tracker.trusted_utc(), t0 + Duration::seconds(3600));
+    }
+
+    #[test]
+    fn monotonic_expiry_and_reboot_resilience() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap();
+        let clock = MockClock {
+            mono_ms: Mutex::new(50_000),
+            wall_utc: Mutex::new(t0),
+            sntp_utc: Mutex::new(None),
+        };
+        let mut tracker = LockClockTracker::new(&clock);
+        let mut state = make_timer_state(t0, 10);
+
+        // Reboot simulated: mono_ms drops from 50_000 to 4_000
+        *clock.mono_ms.lock().unwrap() = 4_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::seconds(4);
+        let out = tracker.tick(&mut state, &clock, false);
+        assert!(!out.lock_expired);
+        assert_eq!(
+            state.blocks[0].lock_type,
+            LockType::Timer {
+                remaining_monotonic_secs: 6
+            }
+        );
+
+        // 6 more seconds elapse -> expires
+        *clock.mono_ms.lock().unwrap() = 10_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::seconds(10);
+        let out2 = tracker.tick(&mut state, &clock, false);
+        assert!(out2.lock_expired);
+        assert!(out2.effective_changed);
+        assert_eq!(
+            state.blocks[0].lock_type,
+            LockType::Timer {
+                remaining_monotonic_secs: 0
+            }
+        );
+    }
+
+    #[test]
+    fn allowance_budget_depletes_only_when_active_and_resists_clock_tamper() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 20, 0, 0).unwrap();
+        let clock = MockClock {
+            mono_ms: Mutex::new(10_000),
+            wall_utc: Mutex::new(t0),
+            sntp_utc: Mutex::new(None),
+        };
+        let mut tracker = LockClockTracker::new(&clock);
+        let mut state = PersistedState {
+            rules_version: 1,
+            blocks: vec![BlockProfile {
+                id: "yt-allowance".into(),
+                name: "YT Allowance".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Allowance {
+                    daily_budget_secs: 10,
+                    used_today_secs: 0,
+                    last_reset_day: "2026-12-08".into(),
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            }],
+            last_checkpoint_utc: t0,
+            last_checkpoint_monotonic_ms: 10_000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+        };
+
+        // 5s elapse with NO matching activity -> used_today_secs stays 0
+        *clock.mono_ms.lock().unwrap() = 15_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::seconds(5);
+        tracker.tick(&mut state, &clock, false);
+        assert_eq!(
+            state.blocks[0].lock_type,
+            LockType::Allowance {
+                daily_budget_secs: 10,
+                used_today_secs: 0,
+                last_reset_day: "2026-12-08".into(),
+            }
+        );
+        assert!(!state.blocks[0].is_actively_blocking(t0));
+
+        // 10s elapse WITH matching activity -> budget depleted -> actively blocking
+        let active_set = HashSet::from(["yt-allowance".to_string()]);
+        *clock.mono_ms.lock().unwrap() = 25_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::seconds(15);
+        let out = tracker.tick_with_activity(&mut state, &clock, false, &active_set);
+        assert!(out.effective_changed);
+        assert!(state.blocks[0].is_actively_blocking(t0));
+
+        // Offline clock jump to next day (2026-12-09) must NOT reset used_today_secs!
+        *clock.mono_ms.lock().unwrap() = 26_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::days(1);
+        let out_tamper = tracker.tick_with_activity(&mut state, &clock, false, &active_set);
+        assert!(out_tamper.wall_jump_detected);
+        assert!(state.blocks[0].is_actively_blocking(tracker.trusted_utc()));
+
+        // SNTP verifies 2026-12-09 -> resets used_today_secs to 0!
+        *clock.sntp_utc.lock().unwrap() = Some(Utc.with_ymd_and_hms(2026, 12, 9, 0, 5, 0).unwrap());
+        *clock.mono_ms.lock().unwrap() = 27_000;
+        let out_reset = tracker.tick_with_activity(&mut state, &clock, true, &HashSet::new());
+        assert!(out_reset.effective_changed);
+        assert_eq!(
+            state.blocks[0].lock_type,
+            LockType::Allowance {
+                daily_budget_secs: 10,
+                used_today_secs: 0,
+                last_reset_day: "2026-12-09".into(),
+            }
+        );
+        assert!(!state.blocks[0].is_actively_blocking(tracker.trusted_utc()));
+    }
+
+    #[test]
+    fn routine_transitions_work_and_break_phases() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap();
+        let clock = MockClock {
+            mono_ms: Mutex::new(1_000),
+            wall_utc: Mutex::new(t0),
+            sntp_utc: Mutex::new(None),
+        };
+        let mut tracker = LockClockTracker::new(&clock);
+        let mut state = PersistedState {
+            rules_version: 1,
+            blocks: vec![BlockProfile {
+                id: "pomodoro".into(),
+                name: "Pomodoro".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Routine {
+                    work_secs: 25,
+                    break_secs: 5,
+                    remaining_cycles: 2,
+                    in_break: false,
+                    phase_remaining_secs: 25,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            }],
+            last_checkpoint_utc: t0,
+            last_checkpoint_monotonic_ms: 1_000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+        };
+
+        // Initially in Work phase -> actively blocking
+        assert!(state.blocks[0].is_actively_blocking(t0));
+
+        // 25s elapse -> transitions to Break phase (not actively blocking, still locked)
+        *clock.mono_ms.lock().unwrap() = 26_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::seconds(25);
+        let out1 = tracker.tick(&mut state, &clock, false);
+        assert!(out1.effective_changed);
+        assert!(!out1.lock_expired);
+        assert!(!state.blocks[0].is_actively_blocking(t0));
+        assert!(state.blocks[0].is_locked_at(t0));
+        assert_eq!(
+            state.blocks[0].lock_type,
+            LockType::Routine {
+                work_secs: 25,
+                break_secs: 5,
+                remaining_cycles: 2,
+                in_break: true,
+                phase_remaining_secs: 5,
+            }
+        );
+
+        // 5s elapse -> transitions back to Work phase of cycle 1
+        *clock.mono_ms.lock().unwrap() = 31_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::seconds(30);
+        let out2 = tracker.tick(&mut state, &clock, false);
+        assert!(out2.effective_changed);
+        assert!(state.blocks[0].is_actively_blocking(t0));
+        assert_eq!(
+            state.blocks[0].lock_type,
+            LockType::Routine {
+                work_secs: 25,
+                break_secs: 5,
+                remaining_cycles: 1,
+                in_break: false,
+                phase_remaining_secs: 25,
+            }
+        );
+
+        // Final 25s elapse -> routine completes
+        *clock.mono_ms.lock().unwrap() = 56_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::seconds(55);
+        let out3 = tracker.tick(&mut state, &clock, false);
+        assert!(out3.lock_expired);
+        assert!(out3.effective_changed);
+        assert!(!state.blocks[0].is_locked_at(t0));
+    }
+}

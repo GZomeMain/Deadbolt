@@ -1,0 +1,457 @@
+use std::cmp::Ordering;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use eframe::egui;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+pub const GITHUB_OWNER: &str = "GZomeMain";
+pub const GITHUB_REPO: &str = "Deadbolt";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl SemVer {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let without_build = stripped.split('+').next()?.trim();
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+            Some((c, _)) => (c, None),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(pa), Some(pb)) => {
+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => pa.cmp(pb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Strips leading `v` and returns `true` if `latest` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (SemVer::parse(current), SemVer::parse(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+pub fn normalized_version_tag(raw: &str) -> String {
+    let t = raw.trim();
+    t.strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t)
+        .to_string()
+}
+
+/// Security invariant: installer download/launch MUST be blocked whenever any lock is active.
+pub fn can_install_update(locked: bool) -> bool {
+    !locked
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GithubAssetJson {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GithubReleaseJson {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAssetJson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub title: String,
+    pub notes: String,
+    pub html_url: String,
+    pub installer_asset: Option<ReleaseAsset>,
+    pub checksums_asset: Option<ReleaseAsset>,
+}
+
+#[derive(Debug)]
+pub enum UpdateCheckResult {
+    UpToDate { latest: String },
+    UpdateAvailable(ReleaseInfo),
+    Error(String),
+}
+
+#[derive(Debug)]
+pub enum InstallResult {
+    LaunchedInstaller,
+    Error(String),
+}
+
+pub fn user_agent() -> String {
+    format!("Deadbolt/{CURRENT_VERSION}")
+}
+
+pub fn latest_release_api_url() -> String {
+    format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest")
+}
+
+pub fn is_repo_configured() -> bool {
+    GITHUB_OWNER != "<YOUR_GITHUB_USERNAME>"
+        && GITHUB_REPO != "<REPO_NAME>"
+        && !GITHUB_OWNER.trim().is_empty()
+        && !GITHUB_REPO.trim().is_empty()
+}
+
+pub fn spawn_update_check(
+    repaint_ctx: egui::Context,
+) -> Receiver<UpdateCheckResult> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = fetch_latest_release();
+        let _ = tx.send(res);
+        repaint_ctx.request_repaint();
+    });
+    rx
+}
+
+fn fetch_latest_release() -> UpdateCheckResult {
+    let url = latest_release_api_url();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .build();
+
+    let resp = match agent
+        .get(&url)
+        .set("User-Agent", &user_agent())
+        .set("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => {
+            return UpdateCheckResult::Error(format!("GitHub Releases returned HTTP {code}"));
+        }
+        Err(e) => {
+            return UpdateCheckResult::Error(format!("Update check failed: {e}"));
+        }
+    };
+
+    let body = match resp.into_string() {
+        Ok(s) => s,
+        Err(e) => return UpdateCheckResult::Error(format!("Failed reading release response: {e}")),
+    };
+
+    let parsed: GithubReleaseJson = match serde_json::from_str(&body) {
+        Ok(p) => p,
+        Err(e) => return UpdateCheckResult::Error(format!("Invalid release JSON: {e}")),
+    };
+
+    let version = normalized_version_tag(&parsed.tag_name);
+    if !is_newer_version(CURRENT_VERSION, &parsed.tag_name) {
+        return UpdateCheckResult::UpToDate { latest: version };
+    }
+
+    let installer_asset = parsed
+        .assets
+        .iter()
+        .find(|a| a.name.starts_with("Deadbolt-Setup-") && a.name.ends_with(".exe"))
+        .map(|a| ReleaseAsset {
+            name: a.name.clone(),
+            download_url: a.browser_download_url.clone(),
+        });
+
+    let checksums_asset = parsed
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| ReleaseAsset {
+            name: a.name.clone(),
+            download_url: a.browser_download_url.clone(),
+        });
+
+    let title = parsed
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Deadbolt {version}"));
+    let notes = parsed
+        .body
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    UpdateCheckResult::UpdateAvailable(ReleaseInfo {
+        version,
+        tag_name: parsed.tag_name,
+        title,
+        notes,
+        html_url: parsed.html_url.unwrap_or_default(),
+        installer_asset,
+        checksums_asset,
+    })
+}
+
+pub fn spawn_download_and_install(
+    release: ReleaseInfo,
+    locked_at_start: bool,
+    repaint_ctx: egui::Context,
+) -> Receiver<InstallResult> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = if !can_install_update(locked_at_start) {
+            InstallResult::Error(
+                "Finish active locks before installing an update.".to_string(),
+            )
+        } else {
+            download_verify_and_launch(&release)
+        };
+        let _ = tx.send(res);
+        repaint_ctx.request_repaint();
+    });
+    rx
+}
+
+fn sanitize_asset_filename(name: &str) -> Option<String> {
+    let file_name = Path::new(name).file_name()?.to_str()?;
+    if file_name == name && !file_name.is_empty() && !file_name.contains(['/', '\\']) {
+        Some(file_name.to_string())
+    } else {
+        None
+    }
+}
+
+fn download_verify_and_launch(release: &ReleaseInfo) -> InstallResult {
+    let Some(asset) = &release.installer_asset else {
+        return InstallResult::Error(
+            "No Deadbolt-Setup-*.exe installer asset found in this release.".into(),
+        );
+    };
+    let Some(safe_name) = sanitize_asset_filename(&asset.name) else {
+        return InstallResult::Error("Invalid installer asset filename.".into());
+    };
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .build();
+
+    let expected_sha256 = if let Some(sums_asset) = &release.checksums_asset {
+        let sums_resp = match agent
+            .get(&sums_asset.download_url)
+            .set("User-Agent", &user_agent())
+            .call()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return InstallResult::Error(format!(
+                    "Failed downloading SHA256SUMS.txt: {e}"
+                ))
+            }
+        };
+        let sums_text = match sums_resp.into_string() {
+            Ok(s) => s,
+            Err(e) => {
+                return InstallResult::Error(format!(
+                    "Failed reading SHA256SUMS.txt: {e}"
+                ))
+            }
+        };
+        match parse_sha256_for_asset(&sums_text, &safe_name) {
+            Some(hash) => Some(hash),
+            None => {
+                return InstallResult::Error(format!(
+                    "SHA256SUMS.txt did not contain a valid checksum for {safe_name}"
+                ))
+            }
+        }
+    } else {
+        None
+    };
+
+    let resp = match agent
+        .get(&asset.download_url)
+        .set("User-Agent", &user_agent())
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => return InstallResult::Error(format!("Installer download failed: {e}")),
+    };
+
+    let dest_path = std::env::temp_dir().join(&safe_name);
+    let mut reader = resp.into_reader();
+    let mut file = match File::create(&dest_path) {
+        Ok(f) => f,
+        Err(e) => return InstallResult::Error(format!("Failed creating temp installer: {e}")),
+    };
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    let _ = fs::remove_file(&dest_path);
+                    return InstallResult::Error(format!("Failed writing installer: {e}"));
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&dest_path);
+                return InstallResult::Error(format!("Download stream interrupted: {e}"));
+            }
+        }
+    }
+    drop(file);
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if let Some(expected) = expected_sha256 {
+        if !actual_sha256.eq_ignore_ascii_case(&expected) {
+            let _ = fs::remove_file(&dest_path);
+            return InstallResult::Error(format!(
+                "SHA-256 verification failed for {safe_name} (expected {expected}, got {actual_sha256})."
+            ));
+        }
+    }
+
+    match std::process::Command::new(&dest_path).spawn() {
+        Ok(_) => InstallResult::LaunchedInstaller,
+        Err(e) => InstallResult::Error(format!("Failed launching installer: {e}")),
+    }
+}
+
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let is_hex64 = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_hex64 {
+            continue;
+        }
+        if let Some(file_part) = parts.next() {
+            let clean_name = file_part.trim_start_matches('*');
+            let base = Path::new(clean_name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(clean_name);
+            if base.eq_ignore_ascii_case(asset_name) {
+                return Some(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ordering_and_v_prefix_stripping() {
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(is_newer_version("0.1.9", "0.1.10"));
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("v0.1.9", "v0.1.10"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(is_newer_version("0.1.0", "v0.2.0-rc.1"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0-rc.1"));
+        assert!(is_newer_version("0.2.0-rc.1", "v0.2.0"));
+    }
+
+    #[test]
+    fn update_installation_is_blocked_while_locked() {
+        assert!(!can_install_update(true));
+        assert!(can_install_update(false));
+    }
+
+    #[test]
+    fn parses_sha256sums_formats() {
+        let sums = "\
+# comment
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Deadbolt-Setup-v0.2.0.exe
+abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd *other.zip
+";
+        assert_eq!(
+            parse_sha256_for_asset(sums, "Deadbolt-Setup-v0.2.0.exe").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(parse_sha256_for_asset(sums, "missing.exe"), None);
+    }
+}

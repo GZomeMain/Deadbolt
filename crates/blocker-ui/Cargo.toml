@@ -1,0 +1,20 @@
+[package]
+name = "blocker-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+dev-bypass = ["shared/dev-bypass"]
+
+[dependencies]
+chrono.workspace = true
+eframe.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shared = { path = "../shared" }
+ureq.workspace = true
+windows-sys.workspace = true

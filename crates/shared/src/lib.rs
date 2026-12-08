@@ -1,0 +1,21 @@
+pub mod browser;
+pub mod clock;
+pub mod hmac_auth;
+pub mod os;
+pub mod pipe;
+pub mod protocol;
+pub mod schema;
+pub mod scm;
+
+pub const PIPE_HEARTBEAT: &str = r"\\.\pipe\BlockerHB";
+pub const PIPE_ADMIN: &str = r"\\.\pipe\BlockerAdmin";
+pub const SVC_NAME: &str = "BlockerSvc";
+pub const WATCHDOG_SVC_NAME: &str = "BlockerWatchdog";
+pub const INTEGRITY_REG_PATH: &str = r"SOFTWARE\Deadbolt\Integrity";
+pub const STATE_DIR: &str = r"C:\ProgramData\Blocker";
+pub const STATE_FILE: &str = r"C:\ProgramData\Blocker\state.json";
+pub const STATE_KEY_FILE: &str = r"C:\ProgramData\Blocker\state.key.dpapi";
+pub const INSTALL_DIR: &str = r"C:\Program Files\Blocker";
+pub const NMH_HOST_NAME: &str = "com.blocker.host";
+pub const GECKO_EXT_ID: &str = "blocker@local";
+pub const CHROMIUM_EXT_ID: &str = "plmkcidmcagfgedhbmibhfkfhmajdgfl";

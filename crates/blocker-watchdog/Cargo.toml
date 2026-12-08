@@ -1,0 +1,13 @@
+[package]
+name = "blocker-watchdog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+dev-bypass = ["shared/dev-bypass"]
+
+[dependencies]
+shared = { path = "../shared" }
+windows-service.workspace = true

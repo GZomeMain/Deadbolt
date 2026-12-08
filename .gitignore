@@ -1,0 +1,14 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Extension build & dependencies
+/extension/node_modules/
+/extension/dist/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
