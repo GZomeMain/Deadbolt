@@ -82,7 +82,7 @@ impl DeadboltApp {
             theme::panel_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    theme::section_label(ui, "ACTIVE ENFORCEMENT · STRICTEST LOCK");
+                    theme::section_label(ui, "PROTECTION ACTIVE");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         theme::status_tag(
                             ui,
@@ -149,7 +149,7 @@ impl DeadboltApp {
             theme::section_header(
                 ui,
                 "ACTIVE LOCKS",
-                "Active locks cannot be shortened or weakened until they expire or pass their unlock check.",
+                "Active locks stay enforced until their timer ends or you complete the unlock check.",
             );
             ui.add_space(6.0);
 
@@ -189,6 +189,36 @@ impl DeadboltApp {
                                     add_seconds: 3600,
                                 });
                             }
+
+                            let ext_entry = self
+                                .active_extend_mins
+                                .entry(block.id.clone())
+                                .or_insert_with(|| "30".to_string());
+                            let resp = theme::text_input(
+                                ui,
+                                egui::TextEdit::singleline(ext_entry)
+                                    .desired_width(44.0)
+                                    .hint_text("min"),
+                            );
+                            if resp.changed() {
+                                ext_entry.retain(|c| c.is_ascii_digit());
+                            }
+                            let custom_mins = ext_entry.trim().parse::<u64>().ok().filter(|&m| m > 0);
+                            if ui
+                                .add_enabled(
+                                    custom_mins.is_some(),
+                                    egui::Button::new("+ Custom (m)"),
+                                )
+                                .on_hover_text("Extend active lock by custom minutes")
+                                .clicked()
+                            {
+                                if let Some(m) = custom_mins {
+                                    self.ipc.send(IpcCommand::ExtendBlock {
+                                        block_id: block.id.clone(),
+                                        add_seconds: m.min(10_080) * 60,
+                                    });
+                                }
+                            }
                         }
                         if !matches!(block.unlock_method, UnlockMethod::Unbreakable)
                             && theme::danger_button(ui, "Unlock").clicked()
@@ -199,6 +229,23 @@ impl DeadboltApp {
                 });
                 ui.add_space(8.0);
             }
+        } else {
+            theme::panel_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    theme::section_label(ui, "NO ACTIVE LOCKS");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::status_tag(ui, "IDLE", TEXT_MUTED);
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Start a saved block below, or use Quick Lock on the right for an instant focus timer.")
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                );
+            });
+            ui.add_space(12.0);
         }
 
         // Ready to Arm (saved inactive profiles)
@@ -208,8 +255,8 @@ impl DeadboltApp {
                 ui.vertical(|ui| {
                     theme::section_header(
                         ui,
-                        "SAVED BLOCK PROFILES",
-                        "Start a saved profile right away or open Blocks to customize rules.",
+                        "YOUR BLOCKS",
+                        "Start a saved block with one click, or open it in Blocks to edit rules.",
                     );
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -219,6 +266,42 @@ impl DeadboltApp {
                 });
             });
             ui.add_space(10.0);
+
+            if inactive_blocks.len() > 3 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Filter:").size(12.5).color(TEXT_SECONDARY));
+                    theme::text_input(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.profile_search)
+                            .desired_width(200.0)
+                            .hint_text("Search saved profiles..."),
+                    );
+                });
+                ui.add_space(8.0);
+            }
+
+            let has_browser_profile = inactive_blocks.iter().any(|b| {
+                b.rule.youtube.is_some()
+                    || b.rule.websites.is_some()
+                    || b.rule.block_pip
+                    || !b.rule.allowed_browsers.is_empty()
+            });
+            if has_browser_profile && !self.has_verified_browser_heartbeat() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Tip: No verified browser extension heartbeat yet — open your browser before arming strict browser/YouTube locks.",
+                        )
+                        .size(11.5)
+                        .color(ACCENT_OCHRE),
+                    );
+                    if theme::secondary_small_button(ui, "Browsers", true).clicked() {
+                        self.refresh_diagnostics();
+                        self.active_view = NavView::Browsers;
+                    }
+                });
+                ui.add_space(6.0);
+            }
 
             if inactive_blocks.is_empty() && active_blocks.is_empty() {
                 ui.label(
@@ -235,16 +318,29 @@ impl DeadboltApp {
                         .color(TEXT_SECONDARY),
                 );
             } else {
+                let q = self.profile_search.trim().to_ascii_lowercase();
                 for block in &inactive_blocks {
+                    if !q.is_empty()
+                        && !block.name.to_ascii_lowercase().contains(&q)
+                        && !block.id.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
                     theme::accent_row(ui, TEXT_MUTED, BG_ROW, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(&block.name)
-                                        .size(14.5)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&block.name)
+                                            .size(14.5)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    let dur_lbl = default_duration_label(&block.lock_type)
+                                        .replace("Saved (", "")
+                                        .replace(')', "");
+                                    theme::status_tag(ui, &dur_lbl, TEXT_MUTED);
+                                });
                                 ui.label(
                                     RichText::new(target_summary(&block.rule))
                                         .size(12.0)
@@ -254,20 +350,11 @@ impl DeadboltApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if theme::vermilion_button(ui, "Start Lock").clicked() {
-                                        let mut armed = block.clone();
-                                        armed.enabled = true;
-                                        if matches!(
-                                            armed.lock_type,
-                                            LockType::Timer {
-                                                remaining_monotonic_secs: 0
-                                            }
-                                        ) {
-                                            armed.lock_type = LockType::Timer {
-                                                remaining_monotonic_secs: 3600,
-                                            };
-                                        }
-                                        self.ipc.send(IpcCommand::UpsertBlock(armed));
+                                    if theme::vermilion_button(ui, "Start").clicked() {
+                                        self.ipc.send(IpcCommand::StartBlock {
+                                            block_id: block.id.clone(),
+                                            duration_secs: None,
+                                        });
                                     }
                                     if theme::secondary_button(ui, "Edit").clicked() {
                                         self.selected_block_id = Some(block.id.clone());
@@ -286,32 +373,38 @@ impl DeadboltApp {
                 }
             }
         });
+    }
 
-        ui.add_space(12.0);
+    fn render_home_right(&mut self, ui: &mut egui::Ui) {
+        let now = Utc::now();
+        let ql_active = self
+            .blocks()
+            .iter()
+            .any(|b| b.id == "quick-lock" && (b.is_locked_at(now) || b.is_actively_blocking(now)));
 
-        // Quick Lock card (single unified Quick Lock experience on Home)
+        // Quick Lock card (streamlined)
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            theme::section_header(
-                ui,
-                "QUICK LOCK",
-                "Start an immediate focus timer without creating a full profile.",
-            );
-            ui.add_space(8.0);
-            theme::hairline_divider(ui);
-            ui.add_space(10.0);
-
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Name:").size(13.0).color(TEXT_SECONDARY));
-                theme::text_input(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.quick_name).desired_width(180.0),
-                );
+                ui.vertical(|ui| {
+                    theme::section_header(
+                        ui,
+                        "QUICK LOCK",
+                        "Start a fast focus timer without creating a profile.",
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ql_active {
+                        theme::status_tag(ui, "RUNNING", ACCENT_VERMILION);
+                    }
+                });
             });
             ui.add_space(8.0);
+            theme::hairline_divider(ui);
+            ui.add_space(8.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Duration:").size(13.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new("Duration:").size(12.5).color(TEXT_SECONDARY));
                 theme::segmented_track(ui, |ui| {
                     for (mins, label) in [(15u64, "15m"), (30, "30m"), (60, "1h"), (120, "2h")] {
                         let sel = self.quick_mins == mins;
@@ -321,13 +414,10 @@ impl DeadboltApp {
                         }
                     }
                 });
-
-                ui.add_space(6.0);
-                ui.label(RichText::new("Custom (min):").size(12.5).color(TEXT_SECONDARY));
                 let resp = theme::text_input(
                     ui,
                     egui::TextEdit::singleline(&mut self.quick_mins_input)
-                        .desired_width(54.0)
+                        .desired_width(46.0)
                         .hint_text("min"),
                 );
                 if resp.changed() {
@@ -342,153 +432,92 @@ impl DeadboltApp {
                     }
                     self.quick_mins_input = self.quick_mins.to_string();
                 }
+                ui.label(RichText::new("m").size(12.0).color(TEXT_MUTED));
             });
 
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.quick_block_shorts, "Block YouTube Shorts");
-                ui.checkbox(&mut self.quick_block_home, "Block YouTube Home Feed");
-                ui.checkbox(&mut self.quick_block_taskmgr, "Block Task Manager + Regedit");
-            });
+            ui.checkbox(&mut self.quick_block_shorts, "Block YouTube Shorts");
+            ui.checkbox(&mut self.quick_block_home, "Block YouTube Home Feed");
+            ui.checkbox(&mut self.quick_block_taskmgr, "Block Task Manager & Regedit");
 
             ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("How to Unlock:").size(13.0).color(TEXT_SECONDARY));
-                theme::segmented_track(ui, |ui| {
-                    for (idx, lbl) in [(0usize, "Random Text"), (1, "Cooldown"), (2, "Unbreakable")]
+            ui.label(
+                RichText::new("Block Websites (optional)")
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+            );
+            theme::text_input(
+                ui,
+                egui::TextEdit::singleline(&mut self.quick_blocked_sites)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("e.g. reddit.com, x.com, twitch.tv"),
+            );
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Unlock Method").size(12.5).color(TEXT_SECONDARY));
+            theme::segmented_track(ui, |ui| {
+                for (idx, lbl) in [(0usize, "Random Text"), (1, "Cooldown"), (2, "Unbreakable")] {
+                    if theme::segmented_option(ui, true, self.quick_unlock_kind == idx, lbl)
+                        .clicked()
                     {
-                        if theme::segmented_option(ui, true, self.quick_unlock_kind == idx, lbl)
-                            .clicked()
-                        {
-                            self.quick_unlock_kind = idx;
-                        }
+                        self.quick_unlock_kind = idx;
                     }
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::vermilion_button(ui, "Start Quick Lock").clicked() {
-                        self.arm_quick_lock();
-                    }
-                });
+                }
             });
 
             if self.quick_unlock_kind == 0 {
                 ui.add_space(4.0);
                 ui.add(
                     egui::Slider::new(&mut self.quick_random_chars, 20..=200)
-                        .text("characters to type"),
+                        .text("characters"),
                 );
             } else if self.quick_unlock_kind == 1 {
                 ui.add_space(4.0);
                 ui.add(
                     egui::Slider::new(&mut self.quick_cooldown_secs, 15..=900)
-                        .text("wait seconds"),
+                        .text("wait secs"),
                 );
             }
-        });
-    }
 
-    fn render_home_right(&mut self, ui: &mut egui::Ui) {
-        let heartbeats = self
-            .service_status
-            .as_ref()
-            .map(|s| s.browser_heartbeats.clone())
-            .unwrap_or_default();
-
-        theme::panel_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                theme::section_label(ui, "BROWSER HEARTBEATS");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let verified_ct = heartbeats.iter().filter(|h| h.verified).count();
-                    ui.label(
-                        RichText::new(format!("{verified_ct} verified"))
-                            .monospace()
-                            .size(11.5)
-                            .color(if verified_ct > 0 {
-                                ACCENT_SAGE
-                            } else {
-                                TEXT_MUTED
-                            }),
-                    );
-                });
-            });
-            ui.label(
-                RichText::new("Allowed browsers report a live extension heartbeat here.")
-                    .size(12.0)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(8.0);
-
-            for browser in &self.installed_browsers {
-                let matching: Vec<&BrowserHeartbeatStatus> = heartbeats
-                    .iter()
-                    .filter(|h| h.browser_exe.eq_ignore_ascii_case(&browser.exe))
-                    .collect();
-                let hb = matching.first().copied();
-                let verified = matching.iter().any(|h| h.verified);
-
-                ui.horizontal(|ui| {
-                    let (dot_r, _) =
-                        ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                    let dot_col = if verified {
-                        ACCENT_SAGE
-                    } else if hb.is_some() {
-                        ACCENT_OCHRE
-                    } else {
-                        TEXT_MUTED
-                    };
-                    ui.painter().circle_filled(dot_r.center(), 3.5, dot_col);
-
-                    ui.label(
-                        RichText::new(&browser.display_name)
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let meta = match hb {
-                            Some(h) => format!(
-                                "pid {} · {}",
-                                h.root_pid,
-                                h.last_pong_age_secs
-                                    .map(|s| format!("{s}s"))
-                                    .unwrap_or_else(|| "pending".into())
-                            ),
-                            None => "offline".into(),
-                        };
-                        ui.label(
-                            RichText::new(meta)
-                                .monospace()
-                                .size(11.5)
-                                .color(if verified {
-                                    TEXT_SECONDARY
-                                } else {
-                                    TEXT_MUTED
-                                }),
-                        );
-                    });
-                });
-                ui.add_space(3.0);
+            ui.add_space(10.0);
+            let ql_btn = if ql_active {
+                "Extend Quick Lock"
+            } else {
+                "Start Quick Lock"
+            };
+            if theme::vermilion_button(ui, ql_btn).clicked() {
+                self.arm_quick_lock();
             }
         });
 
         ui.add_space(12.0);
 
+        let heartbeats: Vec<&BrowserHeartbeatStatus> = self
+            .service_status
+            .as_ref()
+            .map(|s| s.browser_heartbeats.iter().collect())
+            .unwrap_or_default();
+        let verified_ct = heartbeats.iter().filter(|h| h.verified).count();
+
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            theme::section_header(
-                ui,
-                "SYSTEM INTEGRITY",
-                "Service connection, anti-tamper clock, and signed rule state.",
-            );
+            ui.horizontal(|ui| {
+                theme::section_label(ui, "PROTECTION STATUS");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::secondary_small_button(ui, "Browsers", true).clicked() {
+                        self.refresh_diagnostics();
+                        self.active_view = NavView::Browsers;
+                    }
+                });
+            });
             ui.add_space(8.0);
 
             let (svc_val, svc_col) = if self.service_error.is_some() {
-                ("Offline", ACCENT_CRIMSON)
+                ("Not Running", ACCENT_CRIMSON)
             } else if self.service_status.is_some() {
-                ("Connected", ACCENT_SAGE)
+                ("Running", ACCENT_SAGE)
             } else {
-                ("Connecting", ACCENT_OCHRE)
+                ("Connecting...", ACCENT_OCHRE)
             };
 
             let (clk_val, clk_col) = if self
@@ -497,33 +526,27 @@ impl DeadboltApp {
                 .map(|s| s.wall_clock_tampered)
                 .unwrap_or(false)
             {
-                ("Tamper Guard Active", ACCENT_OCHRE)
+                ("Time Jump Blocked", ACCENT_OCHRE)
             } else {
-                ("Monotonic + SNTP OK", ACCENT_SAGE)
+                ("Protected", ACCENT_SAGE)
             };
 
-            let (state_val, state_col) = if self
-                .service_status
-                .as_ref()
-                .map(|s| s.fail_closed_tamper)
-                .unwrap_or(false)
-            {
-                ("Fail-Closed Tamper", ACCENT_CRIMSON)
+            let (ext_val, ext_col) = if verified_ct > 0 {
+                (
+                    format!(
+                        "{verified_ct} Browser{} Connected",
+                        if verified_ct == 1 { "" } else { "s" }
+                    ),
+                    ACCENT_SAGE,
+                )
             } else {
-                ("HMAC-SHA256 Verified", TEXT_PRIMARY)
+                ("No Browser Connected".to_string(), TEXT_MUTED)
             };
-
-            let rules_ver = self
-                .service_status
-                .as_ref()
-                .map(|s| format!("v{}", s.rules_version))
-                .unwrap_or_else(|| "-".into());
 
             for (idx, (k, v, col)) in [
-                ("Service", svc_val, svc_col),
-                ("Clock", clk_val, clk_col),
-                ("State Store", state_val, state_col),
-                ("Rules Version", rules_ver.as_str(), TEXT_SECONDARY),
+                ("Background Service", svc_val, svc_col),
+                ("Clock Protection", clk_val, clk_col),
+                ("Browser Extension", ext_val.as_str(), ext_col),
             ]
             .into_iter()
             .enumerate()
@@ -535,11 +558,77 @@ impl DeadboltApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(k).size(12.5).color(TEXT_SECONDARY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(v).monospace().size(12.0).color(col));
+                        ui.label(RichText::new(v).size(12.5).strong().color(col));
                     });
                 });
                 ui.add_space(4.0);
             }
         });
+    }
+}
+
+fn default_duration_label(lt: &LockType) -> String {
+    match lt {
+        LockType::Timer {
+            remaining_monotonic_secs,
+        } => {
+            let secs = if *remaining_monotonic_secs == 0 {
+                1800
+            } else {
+                *remaining_monotonic_secs
+            };
+            if secs >= 3600 && secs % 3600 == 0 {
+                format!("Saved ({}h)", secs / 3600)
+            } else {
+                format!("Saved ({}m)", (secs / 60).max(1))
+            }
+        }
+        LockType::Schedule { .. } => "Saved (24h)".to_string(),
+        LockType::Routine {
+            work_secs,
+            phase_remaining_secs,
+            ..
+        } => {
+            let secs = if *phase_remaining_secs > 0 {
+                *phase_remaining_secs
+            } else if *work_secs > 0 {
+                *work_secs
+            } else {
+                1500
+            };
+            format!("Saved ({}m)", (secs / 60).max(1))
+        }
+        LockType::Allowance { .. } => "Daily Cap".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_default_duration_labels_cleanly() {
+        assert_eq!(
+            default_duration_label(&LockType::Timer {
+                remaining_monotonic_secs: 0
+            }),
+            "Saved (30m)"
+        );
+        assert_eq!(
+            default_duration_label(&LockType::Timer {
+                remaining_monotonic_secs: 7200
+            }),
+            "Saved (2h)"
+        );
+        assert_eq!(
+            default_duration_label(&LockType::Routine {
+                work_secs: 1500,
+                break_secs: 300,
+                remaining_cycles: 4,
+                in_break: false,
+                phase_remaining_secs: 0,
+            }),
+            "Saved (25m)"
+        );
     }
 }

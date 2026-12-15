@@ -37,19 +37,73 @@
           <div id="primary-countdown" class="countdown-hero">00:00:00</div>
           <div id="summary-meta" class="summary-meta">No active lock</div>
         </div>
+        <div class="hero-progress">
+          <div id="hero-progress-fill" class="hero-progress-fill"></div>
+        </div>
+        <div id="hero-extend-row" class="hero-extend-row" hidden>
+          <button id="hero-extend-15m" type="button" class="btn btn-mini">+15m</button>
+          <button id="hero-extend-1h" type="button" class="btn btn-mini">+1h</button>
+          <div class="hero-extend-custom">
+            <input
+              id="hero-extend-mins"
+              class="input-mini"
+              type="number"
+              min="1"
+              max="10080"
+              step="1"
+              value="30"
+              inputmode="numeric"
+              aria-label="Custom extend minutes"
+            />
+            <button id="hero-extend-custom-btn" type="button" class="btn btn-mini">+ Custom (m)</button>
+          </div>
+        </div>
         <div id="active-highlights" class="active-highlights" hidden></div>
+      </section>
+
+      <section id="current-site-panel" class="panel current-site-panel" hidden>
+        <div class="current-site-row">
+          <div class="current-site-info">
+            <span class="section-label">THIS SITE</span>
+            <span id="current-site-host" class="current-site-host">—</span>
+          </div>
+          <div class="current-site-actions">
+            <select id="block-site-duration" class="duration-select" aria-label="Block site duration">
+              <option value="15">15m</option>
+              <option value="30" selected>30m</option>
+              <option value="60">1h</option>
+              <option value="120">2h</option>
+              <option value="240">4h</option>
+            </select>
+            <button id="block-current-site-btn" type="button" class="btn btn-start">Block Site</button>
+          </div>
+        </div>
       </section>
 
       <section class="panel quick-lock-panel">
         <div class="section-row">
           <span class="section-label">QUICK LOCK</span>
-          <span class="section-hint">Instant strict lock</span>
+          <span id="quick-lock-hint" class="section-hint">Instant strict lock</span>
         </div>
         <div class="preset-grid">
           <button type="button" class="btn btn-preset" data-minutes="15">15m</button>
           <button type="button" class="btn btn-preset" data-minutes="30">30m</button>
           <button type="button" class="btn btn-preset" data-minutes="60">1h</button>
           <button type="button" class="btn btn-preset" data-minutes="120">2h</button>
+        </div>
+        <div class="quick-toggles">
+          <label class="toggle-chip">
+            <input id="ql-shorts" type="checkbox" checked />
+            <span>Shorts</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="ql-home" type="checkbox" checked />
+            <span>Home Feed</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="ql-pip" type="checkbox" />
+            <span>No PiP</span>
+          </label>
         </div>
         <form id="custom-quick-lock-form" class="custom-lock-row">
           <input
@@ -79,6 +133,11 @@
         </div>
       </section>
     </main>
+
+    <footer class="footerbar">
+      <span id="footer-meta" class="footer-meta">v0</span>
+      <button id="open-app-btn" type="button" class="btn btn-mini">Open Deadbolt App</button>
+    </footer>
   </div>
   <script src="popup.js"></script>
 </body>

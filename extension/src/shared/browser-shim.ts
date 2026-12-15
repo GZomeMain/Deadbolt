@@ -6,9 +6,9 @@ export const api: typeof chrome =
 
 export function getExtensionId(): string {
   try {
-    return api.runtime?.id || "blocker@local";
+    return api.runtime?.id || "deadbolt@deadbolt.invalid";
   } catch {
-    return "blocker@local";
+    return "deadbolt@deadbolt.invalid";
   }
 }
 

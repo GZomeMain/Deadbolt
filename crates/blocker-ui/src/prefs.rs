@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -7,11 +9,55 @@ pub const ZOOM_PRESETS: [f32; 4] = [0.85, 1.0, 1.15, 1.25];
 pub const MIN_ZOOM: f32 = 0.85;
 pub const MAX_ZOOM: f32 = 1.25;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickLockPrefs {
+    pub name: String,
+    pub mins: u64,
+    pub block_shorts: bool,
+    pub block_home: bool,
+    pub block_taskmgr: bool,
+    pub block_pip: bool,
+    pub blocked_sites_text: String,
+    pub unlock_kind: usize,
+    pub random_chars: usize,
+    pub cooldown_secs: u64,
+}
+
+impl Default for QuickLockPrefs {
+    fn default() -> Self {
+        Self {
+            name: "Focus Sprint".into(),
+            mins: 30,
+            block_shorts: true,
+            block_home: true,
+            block_taskmgr: true,
+            block_pip: false,
+            blocked_sites_text: String::new(),
+            unlock_kind: 0,
+            random_chars: 32,
+            cooldown_secs: 120,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
     pub zoom_factor: f32,
     pub skipped_version: Option<String>,
+    pub channel_titles: HashMap<String, String>,
+    pub quick_lock: QuickLockPrefs,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub notify_phase_and_expiry: bool,
+    #[serde(default)]
+    pub sound_alerts: bool,
 }
 
 impl Default for UiPrefs {
@@ -19,6 +65,11 @@ impl Default for UiPrefs {
         Self {
             zoom_factor: 1.0,
             skipped_version: None,
+            channel_titles: HashMap::new(),
+            quick_lock: QuickLockPrefs::default(),
+            minimize_to_tray: true,
+            notify_phase_and_expiry: true,
+            sound_alerts: false,
         }
     }
 }
@@ -43,6 +94,9 @@ impl UiPrefs {
         };
         let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
         prefs.zoom_factor = normalize_zoom(prefs.zoom_factor);
+        prefs.quick_lock.mins = prefs.quick_lock.mins.clamp(1, 1440);
+        prefs.quick_lock.random_chars = prefs.quick_lock.random_chars.clamp(20, 500);
+        prefs.quick_lock.cooldown_secs = prefs.quick_lock.cooldown_secs.clamp(10, 86_400);
         prefs
     }
 
@@ -58,7 +112,19 @@ impl UiPrefs {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        let tmp_name = format!(
+            "{}.tmp",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("ui-prefs.json")
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)
     }
 }
 
@@ -67,7 +133,6 @@ pub fn normalize_zoom(z: f32) -> f32 {
         return 1.0;
     }
     let clamped = z.clamp(MIN_ZOOM, MAX_ZOOM);
-    // Snap to nearest preset if within epsilon, otherwise round to 2 decimals.
     for &p in &ZOOM_PRESETS {
         if (clamped - p).abs() < 0.03 {
             return p;
@@ -119,16 +184,52 @@ mod tests {
     }
 
     #[test]
-    fn prefs_roundtrip_on_disk() {
+    fn prefs_roundtrip_on_disk_and_persists_metadata() {
         let dir = std::env::temp_dir().join(format!("deadbolt_prefs_test_{}", std::process::id()));
         let path = dir.join("ui-prefs.json");
+        let mut titles = HashMap::new();
+        titles.insert("UC2C_jShtL725hvbm1arSV9w".into(), "CGP Grey".into());
+
         let prefs = UiPrefs {
             zoom_factor: 1.15,
             skipped_version: Some("0.2.0".into()),
+            channel_titles: titles,
+            quick_lock: QuickLockPrefs {
+                name: "Deep Focus".into(),
+                mins: 45,
+                block_shorts: true,
+                block_home: true,
+                block_taskmgr: true,
+                block_pip: true,
+                blocked_sites_text: "reddit.com, x.com".into(),
+                unlock_kind: 1,
+                random_chars: 40,
+                cooldown_secs: 180,
+            },
+            minimize_to_tray: false,
+            notify_phase_and_expiry: false,
+            sound_alerts: true,
         };
         prefs.save_to(&path).unwrap();
         let loaded = UiPrefs::load_from(&path);
         assert_eq!(loaded, prefs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_loads_older_json_missing_new_fields() {
+        let dir = std::env::temp_dir().join(format!("deadbolt_prefs_compat_{}", std::process::id()));
+        let path = dir.join("ui-prefs.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"zoom_factor": 1.25, "skipped_version": "0.1.5"}"#).unwrap();
+        let loaded = UiPrefs::load_from(&path);
+        assert_eq!(loaded.zoom_factor, 1.25);
+        assert_eq!(loaded.skipped_version.as_deref(), Some("0.1.5"));
+        assert!(loaded.channel_titles.is_empty());
+        assert_eq!(loaded.quick_lock.mins, 30);
+        assert!(loaded.minimize_to_tray);
+        assert!(loaded.notify_phase_and_expiry);
+        assert!(!loaded.sound_alerts);
         let _ = fs::remove_dir_all(&dir);
     }
 }

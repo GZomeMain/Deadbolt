@@ -1,4 +1,5 @@
 import { api, storageGet, storageSet } from "./shared/browser-shim";
+import { renderBlockedIframeDom } from "./shared/dom-block";
 import { FailClosedGuard } from "./shared/fallback";
 import { buildRestoreUrl } from "./shared/restore";
 import {
@@ -126,14 +127,6 @@ function silenceAndClearVideos(clearSrc: boolean): void {
   });
 }
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
 function enforceBlock(reason: string): void {
   const videoTime = (document.querySelector("video") as HTMLVideoElement | null)?.currentTime;
   const restoreUrl = buildRestoreUrl(currentUrl, videoTime);
@@ -144,16 +137,8 @@ function enforceBlock(reason: string): void {
 
   const isIframe = window.self !== window.top;
   if (isIframe) {
-    // Replace embedded player DOM cleanly
-    document.documentElement.innerHTML = `
-      <head><title>Blocked by Deadbolt</title></head>
-      <body style="margin:0;background:#111318;color:#f3f4f6;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center;padding:16px;box-sizing:border-box;">
-        <div>
-          <h2 style="margin:0 0 8px;font-size:18px;color:#f87171;">Deadbolt Blocked Embed</h2>
-          <p style="margin:0;font-size:13px;color:#9ca3af;">${escapeHtml(reason)}</p>
-        </div>
-      </body>
-    `;
+    // Replace embedded player DOM cleanly without innerHTML
+    renderBlockedIframeDom("Deadbolt Blocked Embed", reason);
     return;
   }
 
@@ -267,6 +252,10 @@ api.storage.onChanged.addListener((changes, area) => {
     handleToChannelId =
       (changes.handleToChannelId.newValue as Record<string, string>) ?? {};
   }
+  evaluateCurrentPage();
+});
+
+document.addEventListener("visibilitychange", () => {
   evaluateCurrentPage();
 });
 

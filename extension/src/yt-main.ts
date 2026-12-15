@@ -259,7 +259,7 @@ type FlexyLike = HTMLElement & {
     event: DeadboltChannelMsg["event"],
     detail?: unknown,
     forceEmit = false
-  ): void {
+  ): { channelId: string | null; handle: string | null } {
     const currentUrl = location.href;
     const currentVideoId = extractVideoIdFromUrl(currentUrl);
     const acc = { channelId: null as string | null, handle: null as string | null };
@@ -298,6 +298,7 @@ type FlexyLike = HTMLElement & {
     }
 
     postInfo(event, currentUrl, currentVideoId, acc.channelId, acc.handle, forceEmit);
+    return acc;
   }
 
   function scheduleFollowUpPolls(): void {
@@ -497,6 +498,17 @@ type FlexyLike = HTMLElement & {
     resolveAllSources("navigate-finish", (ev as CustomEvent).detail, true);
     scheduleFollowUpPolls();
   });
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "hidden") {
+        const resolved = resolveAllSources("dom-poll");
+        if (!resolved.channelId) {
+          scheduleFollowUpPolls();
+        }
+      }
+    });
+  }
 
   // Immediately inspect already-populated globals/player/DOM (critical for MV2 <script> injection timing)
   resolveAllSources("init", undefined, true);

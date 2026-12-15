@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{BlockProfile, EffectiveRule, LockType};
+use crate::schema::{format_target_summary, BlockProfile, EffectiveRule, LockType, UnlockMethod};
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
@@ -23,6 +23,43 @@ pub enum RoutinePhase {
     Break,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlockKind {
+    Unbreakable,
+    RandomText,
+    Passcode,
+    Cooldown,
+}
+
+impl Default for UnlockKind {
+    fn default() -> Self {
+        Self::Unbreakable
+    }
+}
+
+impl From<&UnlockMethod> for UnlockKind {
+    fn from(um: &UnlockMethod) -> Self {
+        match um {
+            UnlockMethod::Unbreakable => Self::Unbreakable,
+            UnlockMethod::RandomText { .. } => Self::RandomText,
+            UnlockMethod::Passcode { .. } => Self::Passcode,
+            UnlockMethod::Cooldown { .. } => Self::Cooldown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityLogEntry {
+    pub timestamp: String,
+    pub action: String,
+    pub pid: u32,
+    pub exe: String,
+    pub cmdline: String,
+    pub title: Option<String>,
+    pub reason: String,
+}
+
 /// Compact summary of a saved `BlockProfile` sent to the browser extension in `sync` payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockProfileSummary {
@@ -34,6 +71,12 @@ pub struct BlockProfileSummary {
     #[serde(default)]
     pub actively_blocking: bool,
     pub remaining_secs: u64,
+    #[serde(default)]
+    pub unlock_kind: UnlockKind,
+    #[serde(default)]
+    pub target_summary: String,
+    #[serde(default)]
+    pub can_extend: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance_remaining_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +95,9 @@ impl BlockProfileSummary {
         let locked = profile.is_locked_at(now_utc);
         let actively_blocking = profile.is_actively_blocking(now_utc);
         let remaining_secs = profile.display_remaining_secs(now_utc);
+        let unlock_kind = UnlockKind::from(&profile.unlock_method);
+        let target_summary = format_target_summary(&profile.rule);
+        let can_extend = !matches!(profile.lock_type, LockType::Allowance { .. });
         let mut allowance_remaining_secs = None;
         let mut allowance_daily_budget_secs = None;
         let mut routine_phase = None;
@@ -98,6 +144,9 @@ impl BlockProfileSummary {
             locked,
             actively_blocking,
             remaining_secs,
+            unlock_kind,
+            target_summary,
+            can_extend,
             allowance_remaining_secs,
             allowance_daily_budget_secs,
             routine_phase,
@@ -240,6 +289,23 @@ pub enum HbClientMessage {
         #[serde(default)]
         request_id: Option<String>,
     },
+    ExtendBlock {
+        block_id: String,
+        add_seconds: u64,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    BlockSite {
+        domain: String,
+        #[serde(default)]
+        duration_secs: u64,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    OpenUi {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
 }
 
 /// Requests sent from `blocker-ctl` / `blocker-ui` / `blocker-nmh` -> `blocker-svc` over `\\.\pipe\BlockerAdmin`.
@@ -247,6 +313,10 @@ pub enum HbClientMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AdminRequest {
     GetStatus,
+    GetActivityLog {
+        #[serde(default)]
+        limit: usize,
+    },
     UpsertBlock { block: BlockProfile },
     DeleteBlock { block_id: String },
     ExtendBlock { block_id: String, add_seconds: u64 },
@@ -269,6 +339,12 @@ pub enum AdminRequest {
         block_home_feed: Option<bool>,
         #[serde(default)]
         block_pip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlock_method: Option<UnlockMethod>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_taskmgr: Option<bool>,
+        #[serde(default)]
+        allow_zero_extend_when_locked: bool,
     },
 }
 
@@ -306,6 +382,7 @@ pub struct ServiceStatus {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AdminResponse {
     Status { status: ServiceStatus },
+    ActivityLog { entries: Vec<ActivityLogEntry> },
     Ok { message: String, status: ServiceStatus },
     UnlockChallenge {
         block_id: String,
@@ -491,5 +568,40 @@ mod tests {
         let encoded = serde_json::to_string(&result).unwrap();
         let decoded: HbServerMessage = serde_json::from_str(&encoded).unwrap();
         assert_eq!(result, decoded);
+
+        let extend_msg: HbClientMessage = serde_json::from_str(
+            r#"{"type":"extend_block","block_id":"quick-lock","add_seconds":900,"request_id":"r3"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extend_msg,
+            HbClientMessage::ExtendBlock {
+                block_id: "quick-lock".into(),
+                add_seconds: 900,
+                request_id: Some("r3".into()),
+            }
+        );
+
+        let block_site_msg: HbClientMessage = serde_json::from_str(
+            r#"{"type":"block_site","domain":"reddit.com","duration_secs":1800,"request_id":"r4"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            block_site_msg,
+            HbClientMessage::BlockSite {
+                domain: "reddit.com".into(),
+                duration_secs: 1800,
+                request_id: Some("r4".into()),
+            }
+        );
+
+        let open_ui_msg: HbClientMessage =
+            serde_json::from_str(r#"{"type":"open_ui","request_id":"r5"}"#).unwrap();
+        assert_eq!(
+            open_ui_msg,
+            HbClientMessage::OpenUi {
+                request_id: Some("r5".into()),
+            }
+        );
     }
 }

@@ -1,17 +1,21 @@
-use chrono::{DateTime, Utc, Weekday};
+use chrono::{DateTime, Local, Utc, Weekday};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use shared::schema::{
-    AllowedBrowser, BlockMode, BlockProfile, BlockRule, ExemptRenderer, LockType, ScheduleWindow,
-    UnlockMethod,
+    normalize_domain, AllowedBrowser, BlockMode, BlockProfile, BlockRule, ExemptRenderer, LockType,
+    ScheduleWindow, UnlockMethod, WebsiteRule,
 };
 
 use crate::app::{
     default_yt_rule, format_hms, lock_accent_color, lock_type_badge, starter_template_allowance,
     starter_template_no_shorts, starter_template_study, BlockEditorState, DeadboltApp,
-    EditorSubTab,
+    EditorSubTab, NavView,
 };
 use crate::guards::{validate_hhmm, UiImmutabilityGuards};
 use crate::ipc_client::IpcCommand;
+use crate::presets::{
+    export_profile_to_file, import_profile_from_file, merge_domains, merge_exes,
+    pick_open_json_path, pick_save_json_path, APP_CATEGORY_PACKS, WEBSITE_CATEGORY_PACKS,
+};
 use crate::shortcuts::discover_apps;
 use crate::theme::{
     self, ACCENT_CRIMSON, ACCENT_OCHRE, ACCENT_SAGE, ACCENT_VERMILION, BG_HOVER, BG_ROW,
@@ -78,28 +82,54 @@ impl DeadboltApp {
                     self.selected_block_id = Some(fresh.id.clone());
                     self.editor = Some(BlockEditorState::from_profile(fresh, true, now));
                 }
-                if theme::secondary_button(ui, "Daily YT Cap").clicked() {
-                    let mut tpl = starter_template_allowance();
-                    tpl.id = slugify_block_id(&tpl.name, &existing_ids);
-                    tpl.enabled = false;
-                    self.selected_block_id = Some(tpl.id.clone());
-                    self.editor = Some(BlockEditorState::from_profile(tpl, true, now));
-                }
-                if theme::secondary_button(ui, "Deep Study").clicked() {
-                    let mut tpl = starter_template_study(&self.installed_browsers);
-                    tpl.id = slugify_block_id(&tpl.name, &existing_ids);
-                    tpl.enabled = false;
-                    self.selected_block_id = Some(tpl.id.clone());
-                    self.editor = Some(BlockEditorState::from_profile(tpl, true, now));
-                }
-                if theme::secondary_button(ui, "Hard No-Shorts").clicked() {
-                    let mut tpl = starter_template_no_shorts();
-                    tpl.id = slugify_block_id(&tpl.name, &existing_ids);
-                    tpl.enabled = false;
-                    self.selected_block_id = Some(tpl.id.clone());
-                    self.editor = Some(BlockEditorState::from_profile(tpl, true, now));
-                }
-                ui.label(RichText::new("Templates:").size(12.0).color(TEXT_MUTED));
+                ui.menu_button("Templates / Import ▾", |ui| {
+                    if ui.button("Hard No-Shorts (YouTube)").clicked() {
+                        let mut tpl = starter_template_no_shorts();
+                        tpl.id = slugify_block_id(&tpl.name, &existing_ids);
+                        tpl.enabled = false;
+                        self.selected_block_id = Some(tpl.id.clone());
+                        self.editor = Some(BlockEditorState::from_profile(tpl, true, now));
+                        ui.close_menu();
+                    }
+                    if ui.button("Deep Study (Apps + Sites)").clicked() {
+                        let mut tpl = starter_template_study(&self.installed_browsers);
+                        tpl.id = slugify_block_id(&tpl.name, &existing_ids);
+                        tpl.enabled = false;
+                        self.selected_block_id = Some(tpl.id.clone());
+                        self.editor = Some(BlockEditorState::from_profile(tpl, true, now));
+                        ui.close_menu();
+                    }
+                    if ui.button("Daily YouTube Cap (30m)").clicked() {
+                        let mut tpl = starter_template_allowance();
+                        tpl.id = slugify_block_id(&tpl.name, &existing_ids);
+                        tpl.enabled = false;
+                        self.selected_block_id = Some(tpl.id.clone());
+                        self.editor = Some(BlockEditorState::from_profile(tpl, true, now));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Import from JSON...").clicked() {
+                        ui.close_menu();
+                        if let Some(path) = pick_open_json_path() {
+                            match import_profile_from_file(&path) {
+                                Ok(mut imported) => {
+                                    imported.id = slugify_block_id(&imported.name, &existing_ids);
+                                    imported.enabled = false;
+                                    self.selected_block_id = Some(imported.id.clone());
+                                    self.editor =
+                                        Some(BlockEditorState::from_profile(imported, true, now));
+                                    self.toast = Some((
+                                        "Imported profile draft — review and click Save or Start Lock.".into(),
+                                        false,
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.toast = Some((e, true));
+                                }
+                            }
+                        }
+                    }
+                });
             });
         });
 
@@ -189,16 +219,39 @@ impl DeadboltApp {
                                                 .color(TEXT_PRIMARY),
                                         );
                                         if is_locked {
-                                            theme::status_tag(ui, "LOCKED", ACCENT_VERMILION);
-                                        } else {
-                                            theme::status_tag(ui, "SAVED", TEXT_SECONDARY);
+                                            theme::status_tag(ui, "ACTIVE", ACCENT_VERMILION);
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if is_locked {
+                                                    if !matches!(
+                                                        block.unlock_method,
+                                                        UnlockMethod::Unbreakable
+                                                    ) && theme::secondary_small_button(
+                                                        ui, "Unlock", true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.open_unlock_modal(block);
+                                                    }
+                                                } else if theme::secondary_small_button(
+                                                    ui, "Start", true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.ipc.send(IpcCommand::StartBlock {
+                                                        block_id: block.id.clone(),
+                                                        duration_secs: None,
+                                                    });
+                                                }
+                                            },
+                                        );
                                     });
                                     let (lt_txt, lt_col) = lock_type_badge(&block.lock_type, now);
                                     ui.label(
                                         RichText::new(lt_txt)
-                                            .monospace()
-                                            .size(11.0)
+                                            .size(11.5)
                                             .color(if is_locked { lt_col } else { TEXT_MUTED }),
                                     );
                                 });
@@ -253,6 +306,15 @@ impl DeadboltApp {
             .unwrap_or(false);
         let existing_ids: Vec<String> = self.blocks().iter().map(|b| b.id.clone()).collect();
 
+        let unsaved = self
+            .editor
+            .as_ref()
+            .map(|e| e.has_unsaved_changes())
+            .unwrap_or(false);
+        let mut dry_run_profile: Option<BlockProfile> = None;
+        let mut duplicate_profile: Option<BlockProfile> = None;
+        let mut export_profile: Option<BlockProfile> = None;
+
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -274,19 +336,12 @@ impl DeadboltApp {
                 } else {
                     theme::status_tag(ui, "UNLOCKED", TEXT_SECONDARY);
                 }
+                if unsaved {
+                    theme::status_tag(ui, "UNSAVED", ACCENT_OCHRE);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(ex) = &existing {
-                        let can_del = UiImmutabilityGuards::can_delete_block(locked);
-                        if ui
-                            .add_enabled(can_del, egui::Button::new("Delete"))
-                            .clicked()
-                        {
-                            self.ipc.send(IpcCommand::DeleteBlock(ex.id.clone()));
-                            self.editor = None;
-                            self.selected_block_id = None;
-                            return;
-                        }
                         if locked && !matches!(ex.unlock_method, UnlockMethod::Unbreakable) {
                             if theme::danger_button(ui, "Unlock").clicked() {
                                 self.open_unlock_modal(ex);
@@ -306,8 +361,67 @@ impl DeadboltApp {
                             self.save_editor(false);
                         }
                     }
+
+                    let mut delete_id: Option<String> = None;
+                    if let Some(ed) = &self.editor {
+                        let ex_ref = existing.as_ref();
+                        ui.menu_button("More ▾", |ui| {
+                            if ui.button("Test Rules (Dry-Run)").clicked() {
+                                dry_run_profile = Some(ed.profile.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Duplicate Profile").clicked() {
+                                duplicate_profile = Some(ed.profile.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Export JSON...").clicked() {
+                                export_profile = Some(ed.profile.clone());
+                                ui.close_menu();
+                            }
+                            if let Some(ex) = ex_ref {
+                                ui.separator();
+                                let can_del = UiImmutabilityGuards::can_delete_block(locked);
+                                if ui
+                                    .add_enabled(can_del, egui::Button::new("Delete Profile"))
+                                    .clicked()
+                                {
+                                    delete_id = Some(ex.id.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    if let Some(id) = delete_id {
+                        self.ipc.send(IpcCommand::DeleteBlock(id));
+                        self.editor = None;
+                        self.selected_block_id = None;
+                        return;
+                    }
                 });
             });
+
+            if let Some(ed_ref) = &self.editor {
+                let uses_browser = ed_ref.profile.rule.youtube.is_some()
+                    || ed_ref.profile.rule.websites.is_some()
+                    || ed_ref.profile.rule.block_pip
+                    || !ed_ref.profile.rule.allowed_browsers.is_empty();
+                if !locked && uses_browser && !self.has_verified_browser_heartbeat() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Pre-flight check: No verified browser extension heartbeat is active. Open your browser with Deadbolt enabled before starting this lock.",
+                            )
+                            .size(12.0)
+                            .color(ACCENT_OCHRE),
+                        );
+                        if theme::secondary_small_button(ui, "Check Browsers", true).clicked() {
+                            self.refresh_diagnostics();
+                            self.active_view = NavView::Browsers;
+                        }
+                    });
+                }
+            }
 
             let Some(ed) = self.editor.as_mut() else {
                 return;
@@ -324,13 +438,6 @@ impl DeadboltApp {
                     ed.profile.id = slugify_block_id(&ed.profile.name, &existing_ids);
                     self.selected_block_id = Some(ed.profile.id.clone());
                 }
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("ID: {}", ed.profile.id))
-                        .monospace()
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
             });
 
             ui.add_space(12.0);
@@ -339,6 +446,7 @@ impl DeadboltApp {
             ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (EditorSubTab::Apps, "Apps"),
+                    (EditorSubTab::Websites, "Websites"),
                     (EditorSubTab::YouTube, "YouTube"),
                     (EditorSubTab::ScheduleAndTimer, "Lock Duration"),
                     (EditorSubTab::Unlock, "How to Unlock"),
@@ -372,6 +480,9 @@ impl DeadboltApp {
                 EditorSubTab::Apps => {
                     self.render_editor_apps_tab(ui, locked, existing.as_ref().map(|b| &b.rule));
                 }
+                EditorSubTab::Websites => {
+                    self.render_editor_websites_tab(ui, locked, existing.as_ref().map(|b| &b.rule));
+                }
                 EditorSubTab::YouTube => {
                     self.render_editor_youtube_tab(ui, locked, existing.as_ref().map(|b| &b.rule));
                 }
@@ -383,6 +494,34 @@ impl DeadboltApp {
                 }
             }
         });
+
+        if let Some(p) = dry_run_profile {
+            self.dry_run_target_id = "__editor__".to_string();
+            self.trigger_dry_run(&p);
+            self.active_view = NavView::Activity;
+        }
+        if let Some(mut dup) = duplicate_profile {
+            dup.name = format!("{} Copy", dup.name.trim());
+            dup.id = slugify_block_id(&dup.name, &existing_ids);
+            dup.enabled = false;
+            self.selected_block_id = Some(dup.id.clone());
+            self.editor = Some(BlockEditorState::from_profile(dup, true, now));
+        }
+        if let Some(exp) = export_profile {
+            if let Some(path) = pick_save_json_path(&exp.id) {
+                match export_profile_to_file(&exp, &path) {
+                    Ok(()) => {
+                        self.toast = Some((
+                            format!("Exported '{}' to {}", exp.name, path.display()),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.toast = Some((e, true));
+                    }
+                }
+            }
+        }
     }
 
     fn render_editor_apps_tab(
@@ -410,9 +549,18 @@ impl DeadboltApp {
                     .desired_width(220.0)
                     .hint_text("Filter installed or running apps..."),
             );
+            ui.checkbox(&mut self.apps_running_only, "Running only");
             if theme::secondary_button(ui, "Rescan").clicked() {
                 self.discovered_apps = discover_apps();
             }
+            ui.menu_button("+ Add Pack ▾", |ui| {
+                for pack in APP_CATEGORY_PACKS {
+                    if ui.button(pack.label.trim_start_matches("+ ")).clicked() {
+                        merge_exes(&mut ed.profile.rule.blocked_exes, pack.exes);
+                        ui.close_menu();
+                    }
+                }
+            });
         });
 
         ui.add_space(6.0);
@@ -424,6 +572,9 @@ impl DeadboltApp {
                 .max_height(155.0)
                 .show(ui, |ui| {
                     for app in &self.discovered_apps {
+                        if self.apps_running_only && !app.source.contains("Running") {
+                            continue;
+                        }
                         if !query.is_empty()
                             && !app.display_name.to_ascii_lowercase().contains(&query)
                             && !app.exe.to_ascii_lowercase().contains(&query)
@@ -490,6 +641,45 @@ impl DeadboltApp {
             }
         });
 
+        // Show custom/preset .exe entries that weren't in discovered_apps so users can review/remove them.
+        let custom_exes: Vec<String> = ed
+            .profile
+            .rule
+            .blocked_exes
+            .iter()
+            .filter(|exe| {
+                !self
+                    .discovered_apps
+                    .iter()
+                    .any(|d| d.exe.eq_ignore_ascii_case(exe))
+            })
+            .cloned()
+            .collect();
+        if !custom_exes.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Custom/Preset:").size(12.0).color(TEXT_MUTED));
+                for exe in custom_exes {
+                    let can_rm = UiImmutabilityGuards::can_remove_blocked_exe(
+                        locked,
+                        existing_rule,
+                        &exe,
+                    );
+                    let label = if can_rm {
+                        format!("{exe}  ×")
+                    } else {
+                        exe.clone()
+                    };
+                    if theme::secondary_small_button(ui, &label, can_rm).clicked() {
+                        ed.profile
+                            .rule
+                            .blocked_exes
+                            .retain(|e| !e.eq_ignore_ascii_case(&exe));
+                    }
+                }
+            });
+        }
+
         ui.add_space(12.0);
         theme::hairline_divider(ui);
         ui.add_space(12.0);
@@ -530,6 +720,212 @@ impl DeadboltApp {
                 &self.installed_browsers,
                 &mut self.custom_exempt_input,
             );
+        }
+    }
+
+    fn render_editor_websites_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        locked: bool,
+        existing_rule: Option<&BlockRule>,
+    ) {
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+
+        theme::section_header(
+            ui,
+            "WEBSITE BLOCKING",
+            "Block distracting websites across browsers or restrict browsing to an explicit allowlist.",
+        );
+        ui.add_space(8.0);
+
+        let mut web_enabled = ed.profile.rule.websites.is_some();
+        let can_disable_web = UiImmutabilityGuards::can_disable_websites(locked, existing_rule);
+        if ui
+            .add_enabled(
+                !web_enabled || can_disable_web,
+                egui::Checkbox::new(&mut web_enabled, "Enable Website Blocking"),
+            )
+            .changed()
+        {
+            if web_enabled {
+                ed.profile.rule.websites = Some(WebsiteRule {
+                    mode: BlockMode::Blocklist,
+                    domains: vec![],
+                });
+            } else {
+                ed.profile.rule.websites = None;
+            }
+        }
+
+        let Some(web) = ed.profile.rule.websites.as_mut() else {
+            return;
+        };
+
+        ui.add_space(10.0);
+        theme::hairline_divider(ui);
+        ui.add_space(10.0);
+
+        theme::section_header(
+            ui,
+            "FILTER RULES",
+            "Choose whether listed domains are blocked or are the only websites allowed.",
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Website Mode:").size(13.0).color(TEXT_SECONDARY));
+            let can_allow = UiImmutabilityGuards::can_change_website_mode(
+                locked,
+                existing_rule,
+                BlockMode::Allowlist,
+            );
+            let can_block = UiImmutabilityGuards::can_change_website_mode(
+                locked,
+                existing_rule,
+                BlockMode::Blocklist,
+            );
+            theme::segmented_track(ui, |ui| {
+                if theme::segmented_option(
+                    ui,
+                    can_allow,
+                    web.mode == BlockMode::Allowlist,
+                    "Only allow listed websites",
+                )
+                .clicked()
+                {
+                    web.mode = BlockMode::Allowlist;
+                }
+                if theme::segmented_option(
+                    ui,
+                    can_block,
+                    web.mode == BlockMode::Blocklist,
+                    "Block listed websites",
+                )
+                .clicked()
+                {
+                    web.mode = BlockMode::Blocklist;
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        theme::hairline_divider(ui);
+        ui.add_space(12.0);
+
+        let dom_subtitle = match web.mode {
+            BlockMode::Allowlist => {
+                "Only these domains (and their subdomains) can be visited while locked."
+            }
+            BlockMode::Blocklist => {
+                "These domains (and their subdomains) are blocked. Separate multiple with commas."
+            }
+        };
+        theme::section_header(ui, "DOMAINS", dom_subtitle);
+        ui.add_space(8.0);
+
+        let can_add_dom = UiImmutabilityGuards::can_add_website_domain(locked, existing_rule);
+        let mut add_err: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            let edit_resp = theme::text_input_enabled(
+                ui,
+                can_add_dom,
+                egui::TextEdit::singleline(&mut self.website_input)
+                    .desired_width(280.0)
+                    .hint_text("e.g. reddit.com, x.com, twitch.tv"),
+            );
+            let submitted = edit_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !self.website_input.trim().is_empty();
+            let clicked = ui
+                .add_enabled(
+                    can_add_dom && !self.website_input.trim().is_empty(),
+                    egui::Button::new("Add Site"),
+                )
+                .clicked();
+            if submitted || clicked {
+                let mut added_any = false;
+                let mut bad_tokens = Vec::new();
+                for token in self
+                    .website_input
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    if let Some(norm) = normalize_domain(token) {
+                        if !web.domains.iter().any(|d| d.eq_ignore_ascii_case(&norm)) {
+                            web.domains.push(norm);
+                        }
+                        added_any = true;
+                    } else {
+                        bad_tokens.push(token.trim().to_string());
+                    }
+                }
+                if added_any && bad_tokens.is_empty() {
+                    self.website_input.clear();
+                } else if !bad_tokens.is_empty() {
+                    if added_any {
+                        self.website_input = bad_tokens.join(", ");
+                    }
+                    add_err = Some(format!(
+                        "Invalid domain(s): {} (expected e.g. reddit.com)",
+                        bad_tokens.join(", ")
+                    ));
+                }
+            }
+            ui.add_enabled_ui(can_add_dom, |ui| {
+                ui.menu_button("+ Add Pack ▾", |ui| {
+                    for pack in WEBSITE_CATEGORY_PACKS {
+                        if ui.button(pack.label.trim_start_matches("+ ")).clicked() {
+                            merge_domains(&mut web.domains, pack.domains);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(err) = add_err {
+            self.toast = Some((err, true));
+        }
+
+        ui.add_space(8.0);
+        let mut rm_dom = None;
+        let domains_snapshot = web.domains.clone();
+        if domains_snapshot.is_empty() {
+            theme::row_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("No website domains added yet.")
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+        } else {
+            for dom in &domains_snapshot {
+                let can_rm =
+                    UiImmutabilityGuards::can_remove_website_domain(locked, existing_rule, dom);
+                theme::row_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(dom)
+                                .monospace()
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::secondary_small_button(ui, "Remove", can_rm).clicked() {
+                                rm_dom = Some(dom.clone());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        }
+        if let Some(rm) = rm_dom {
+            web.domains.retain(|d| d != &rm);
         }
     }
 
@@ -867,10 +1263,16 @@ impl DeadboltApp {
                 windows,
                 lock_end_utc,
             } => {
+                let local_offset_mins = Local::now().offset().local_minus_utc() / 60;
+                let offset_sign = if local_offset_mins >= 0 { "+" } else { "-" };
+                let abs_m = local_offset_mins.abs();
+                let local_tz_label =
+                    format!("UTC{offset_sign}{:02}:{:02}", abs_m / 60, abs_m % 60);
+
                 theme::section_header(
                     ui,
-                    "SCHEDULED WINDOWS (UTC 24H HH:MM)",
-                    "Enforces blocking during these recurring UTC time windows until the lock end date.",
+                    &format!("SCHEDULED WINDOWS (LOCAL TIME · {local_tz_label})"),
+                    "Enforces blocking during these recurring daily time windows until the lock end date.",
                 );
                 ui.add_space(8.0);
                 let mut rm_idx = None;
@@ -891,9 +1293,21 @@ impl DeadboltApp {
                                     Weekday::Sun => "Sun",
                                 })
                                 .collect();
+                            let tz_tag = if win.utc_offset_mins == 0 && local_offset_mins != 0 {
+                                "UTC"
+                            } else {
+                                let s = if win.utc_offset_mins >= 0 { "+" } else { "-" };
+                                let am = win.utc_offset_mins.abs();
+                                if am == 0 {
+                                    "UTC"
+                                } else {
+                                    let _ = s;
+                                    "Local"
+                                }
+                            };
                             ui.label(
                                 RichText::new(format!(
-                                    "{}  |  {} - {}",
+                                    "{}  |  {} - {} ({tz_tag})",
                                     if days_str.is_empty() {
                                         "Every day".into()
                                     } else {
@@ -970,6 +1384,7 @@ impl DeadboltApp {
                             days,
                             start_hhmm: ed.new_win_start.trim().to_string(),
                             end_hhmm: ed.new_win_end.trim().to_string(),
+                            utc_offset_mins: local_offset_mins,
                         });
                     }
                 });
@@ -986,6 +1401,13 @@ impl DeadboltApp {
                     if !locked || candidate >= *lock_end_utc {
                         *lock_end_utc = candidate;
                     }
+                    let local_end = lock_end_utc.with_timezone(&Local);
+                    ui.label(
+                        RichText::new(format!("Ends: {}", local_end.format("%Y-%m-%d %H:%M")))
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
                 });
             }
             LockType::Allowance {
@@ -1076,6 +1498,31 @@ impl DeadboltApp {
                     *remaining_cycles = ed.routine_cycles;
                     *in_break = false;
                     *phase_remaining_secs = *work_secs;
+                } else {
+                    ui.add_space(8.0);
+                    let phase_lbl = if *in_break { "BREAK PHASE" } else { "WORK PHASE" };
+                    let phase_col = if *in_break {
+                        ACCENT_SAGE
+                    } else {
+                        ACCENT_VERMILION
+                    };
+                    let tot = if *in_break { *break_secs } else { *work_secs }.max(1) as f32;
+                    let frac = (1.0 - (*phase_remaining_secs as f32 / tot)).clamp(0.0, 1.0);
+                    ui.horizontal(|ui| {
+                        theme::status_tag(ui, phase_lbl, phase_col);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} remaining · {} cycle(s) left",
+                                format_hms(*phase_remaining_secs),
+                                *remaining_cycles
+                            ))
+                            .monospace()
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    theme::progress_bar(ui, frac, phase_col, 6.0);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1340,6 +1787,22 @@ fn render_allowed_browsers_card(
                 }
             }
         }
+        ui.add_space(6.0);
+        theme::hairline_divider(ui);
+        ui.add_space(6.0);
+        let was_pip = existing_rule.map(|r| r.block_pip).unwrap_or(false);
+        let can_toggle_pip = UiImmutabilityGuards::can_toggle_block_pip(
+            locked,
+            was_pip,
+            !ed.profile.rule.block_pip,
+        );
+        ui.add_enabled(
+            !ed.profile.rule.block_pip || can_toggle_pip,
+            egui::Checkbox::new(
+                &mut ed.profile.rule.block_pip,
+                "Block Picture-in-Picture (PiP) windows",
+            ),
+        );
         ui.add_space(6.0);
         theme::hairline_divider(ui);
         ui.add_space(6.0);

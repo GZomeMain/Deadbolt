@@ -116,11 +116,11 @@ mod tests {
         let nonce = generate_nonce_hex();
         assert_eq!(nonce.len(), 16);
 
-        let tag = compute_pong_hmac(&secret, &nonce, "blocker@local");
-        assert!(verify_pong_hmac(&secret, &nonce, "blocker@local", &tag));
+        let tag = compute_pong_hmac(&secret, &nonce, "deadbolt@deadbolt.invalid");
+        assert!(verify_pong_hmac(&secret, &nonce, "deadbolt@deadbolt.invalid", &tag));
         assert!(!verify_pong_hmac(&secret, &nonce, "other@ext", &tag));
-        assert!(!verify_pong_hmac(&secret, "0000000000000000", "blocker@local", &tag));
-        assert!(!verify_pong_hmac(&[0u8; 32], &nonce, "blocker@local", &tag));
+        assert!(!verify_pong_hmac(&secret, "0000000000000000", "deadbolt@deadbolt.invalid", &tag));
+        assert!(!verify_pong_hmac(&[0u8; 32], &nonce, "deadbolt@deadbolt.invalid", &tag));
     }
 
     #[test]
@@ -130,11 +130,11 @@ mod tests {
         )
         .unwrap();
         let nonce = "deadbeefcafebabe";
-        let ext_id = "blocker@local";
+        let ext_id = "deadbolt@deadbolt.invalid";
         let digest = compute_pong_hmac(&secret, nonce, ext_id);
         assert_eq!(
             digest,
-            "84028e1f5c5fb5931662ab05e74e410499cf6eb056afb35cb4343e1fd157c50c"
+            "f54f5591a7af3d30126088002e934a1667ad2073b9af5ff7b26223f156f26d66"
         );
     }
 }

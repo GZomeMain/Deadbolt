@@ -10,9 +10,11 @@ use shared::browser::{
     KNOWN_BROWSERS,
 };
 use shared::os::{ProcessInfo, ProcessTerminator, WindowInfo};
+use shared::protocol::ActivityLogEntry;
 use shared::schema::{host_matches_domain, BlockMode, BlockProfile, EffectiveRule, LockType};
 
 pub const ENFORCER_LOG_PATH: &str = r"C:\ProgramData\Blocker\enforcer.log";
+pub const ENFORCER_LOG_ROTATED_PATH: &str = r"C:\ProgramData\Blocker\enforcer.log.1";
 pub const ENFORCER_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +57,66 @@ pub fn format_log_entry(entry: &EnforcementLogEntry) -> String {
     }
 }
 
+fn extract_quoted_field(line: &str, key_eq_quote: &str) -> Option<String> {
+    let start = line.find(key_eq_quote)? + key_eq_quote.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Parses one audit line emitted by `format_log_entry` into an `ActivityLogEntry`.
+pub fn parse_log_line(line: &str) -> Option<ActivityLogEntry> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(4, " | ");
+    let timestamp = parts.next()?.trim().to_string();
+    let action = parts.next()?.trim().to_string();
+    let pid_part = parts.next()?.trim();
+    let pid = pid_part.strip_prefix("pid=")?.parse::<u32>().ok()?;
+    let rest = parts.next()?;
+
+    let exe = extract_quoted_field(rest, "exe=\"")?;
+    let cmdline = extract_quoted_field(rest, "cmd=\"")?;
+    let reason = extract_quoted_field(rest, "rule=\"")?;
+    let title = extract_quoted_field(rest, "title=\"");
+
+    Some(ActivityLogEntry {
+        timestamp,
+        action,
+        pid,
+        exe,
+        cmdline,
+        title,
+        reason,
+    })
+}
+
+/// Reads up to `limit` most-recent enforcement entries across the rotated and active log files,
+/// ordered newest-first.
+pub fn read_recent_activity_log(
+    primary_path: &std::path::Path,
+    rotated_path: &std::path::Path,
+    limit: usize,
+) -> Vec<ActivityLogEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    for path in [rotated_path, primary_path] {
+        if let Ok(raw) = fs::read_to_string(path) {
+            for line in raw.lines() {
+                if let Some(entry) = parse_log_line(line) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    entries.reverse();
+    entries.truncate(limit);
+    entries
+}
 pub trait EnforcementAuditLogger: Send + Sync {
     fn log_entry(&self, entry: &EnforcementLogEntry) -> io::Result<()>;
 }
@@ -1198,5 +1260,45 @@ mod tests {
         let actions = evaluate_enforcement(&rule, &procs, &wins, 9999);
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], EnforcementAction::CloseWindow { hwnd: 1, .. }));
+    }
+
+    #[test]
+    fn parses_and_reads_recent_activity_log_across_rotation() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("deadbolt_log_read_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let log_path = temp_dir.join("enforcer.log");
+        let logger = FileAuditLogger::new(&log_path, 350);
+
+        let e1 = EnforcementLogEntry {
+            timestamp: "2026-12-12T08:00:00Z".into(),
+            action: "KILL",
+            pid: 100,
+            exe: "steam.exe".into(),
+            cmdline: "steam.exe".into(),
+            title: None,
+            reason: "blocked_exes matched 'steam.exe'".into(),
+        };
+        let e2 = EnforcementLogEntry {
+            timestamp: "2026-12-12T08:01:00Z".into(),
+            action: "CLOSE_WINDOW",
+            pid: 200,
+            exe: "zen.exe".into(),
+            cmdline: "zen.exe".into(),
+            title: Some("Picture in picture".into()),
+            reason: "PiP window closed".into(),
+        };
+        logger.log_entry(&e1).unwrap();
+        logger.log_entry(&e1).unwrap();
+        logger.log_entry(&e2).unwrap();
+
+        let recent = read_recent_activity_log(&log_path, &logger.rotated_path(), 10);
+        assert!(recent.len() >= 2);
+        assert_eq!(recent[0].action, "CLOSE_WINDOW");
+        assert_eq!(recent[0].title.as_deref(), Some("Picture in picture"));
+        assert_eq!(recent.last().unwrap().exe, "steam.exe");
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

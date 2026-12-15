@@ -194,9 +194,25 @@ fn attach_verified_browser(mut msg: HbClientMessage, ancestor: &BrowserAncestor)
         }
         HbClientMessage::StartBlock { .. }
         | HbClientMessage::StartQuickLock { .. }
-        | HbClientMessage::RequestSync { .. } => {}
+        | HbClientMessage::RequestSync { .. }
+        | HbClientMessage::ExtendBlock { .. }
+        | HbClientMessage::BlockSite { .. }
+        | HbClientMessage::OpenUi { .. } => {}
     }
     msg
+}
+
+fn launch_desktop_ui() -> std::result::Result<String, String> {
+    let exe_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("blocker-ui.exe")));
+    let Some(ui_exe) = exe_path.filter(|p| p.exists()) else {
+        return Err("blocker-ui.exe not found next to blocker-nmh.exe".to_string());
+    };
+    std::process::Command::new(&ui_exe)
+        .spawn()
+        .map(|_| "Launched Deadbolt desktop app".to_string())
+        .map_err(|e| format!("Failed launching Deadbolt UI: {e}"))
 }
 
 fn forward_admin_command<W: Write>(
@@ -235,8 +251,62 @@ fn forward_admin_command<W: Write>(
                 block_shorts,
                 block_home_feed,
                 block_pip,
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: false,
             },
         ),
+        HbClientMessage::ExtendBlock {
+            block_id,
+            add_seconds,
+            request_id,
+        } => (
+            "extend_block",
+            request_id,
+            AdminRequest::ExtendBlock {
+                block_id,
+                add_seconds,
+            },
+        ),
+        HbClientMessage::BlockSite {
+            domain,
+            duration_secs,
+            request_id,
+        } => (
+            "block_site",
+            request_id,
+            AdminRequest::StartQuickLock {
+                duration_secs,
+                name: None,
+                domains: vec![domain],
+                block_shorts: Some(false),
+                block_home_feed: Some(false),
+                block_pip: false,
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: true,
+            },
+        ),
+        HbClientMessage::OpenUi { request_id } => {
+            let ack = match launch_desktop_ui() {
+                Ok(message) => HbServerMessage::CommandResult {
+                    request_id,
+                    action: "open_ui".to_string(),
+                    ok: true,
+                    message,
+                    rules_version: None,
+                },
+                Err(message) => HbServerMessage::CommandResult {
+                    request_id,
+                    action: "open_ui".to_string(),
+                    ok: false,
+                    message,
+                    rules_version: None,
+                },
+            };
+            write_frame(stdout_w, &ack)?;
+            return Ok(());
+        }
         HbClientMessage::RequestSync { request_id } => {
             ("request_sync", request_id, AdminRequest::GetStatus)
         }
@@ -280,7 +350,7 @@ fn forward_admin_command<W: Write>(
             };
             write_frame(stdout_w, &err_ack)?;
         }
-        Ok(AdminResponse::UnlockChallenge { .. }) => {
+        Ok(AdminResponse::UnlockChallenge { .. }) | Ok(AdminResponse::ActivityLog { .. }) => {
             let err_ack = HbServerMessage::CommandResult {
                 request_id,
                 action: action.to_string(),
@@ -368,7 +438,10 @@ where
             match msg {
                 HbClientMessage::StartBlock { .. }
                 | HbClientMessage::StartQuickLock { .. }
-                | HbClientMessage::RequestSync { .. } => {
+                | HbClientMessage::RequestSync { .. }
+                | HbClientMessage::ExtendBlock { .. }
+                | HbClientMessage::BlockSite { .. }
+                | HbClientMessage::OpenUi { .. } => {
                     if let Err(e) = forward_admin_command(msg, admin, &mut stdout_w) {
                         log_nmh(&format!("stdout write_frame error on admin command: {e}"));
                         return Ok(());
@@ -799,6 +872,47 @@ mod tests {
                 ref profiles,
                 ..
             } if profiles.len() == 1
+        ));
+
+        // ExtendBlock and BlockSite forward cleanly to AdminRequest
+        let mut out_ext = Vec::new();
+        forward_admin_command(
+            HbClientMessage::ExtendBlock {
+                block_id: "quick-lock".into(),
+                add_seconds: 900,
+                request_id: Some("r-ext".into()),
+            },
+            &admin_sync,
+            &mut out_ext,
+        )
+        .unwrap();
+        let mut out_site = Vec::new();
+        forward_admin_command(
+            HbClientMessage::BlockSite {
+                domain: "reddit.com".into(),
+                duration_secs: 1800,
+                request_id: Some("r-site".into()),
+            },
+            &admin_sync,
+            &mut out_site,
+        )
+        .unwrap();
+        let reqs = admin_sync.requests.lock().unwrap();
+        assert!(matches!(
+            &reqs[1],
+            AdminRequest::ExtendBlock {
+                block_id,
+                add_seconds: 900
+            } if block_id == "quick-lock"
+        ));
+        assert!(matches!(
+            &reqs[2],
+            AdminRequest::StartQuickLock {
+                duration_secs: 1800,
+                allow_zero_extend_when_locked: true,
+                domains,
+                ..
+            } if domains == &vec!["reddit.com".to_string()]
         ));
     }
 }

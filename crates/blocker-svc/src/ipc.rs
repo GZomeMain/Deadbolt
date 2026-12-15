@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -17,6 +18,9 @@ use shared::schema::{
     LockType, PersistedState, StateStore, UnlockMethod, WebsiteRule, YoutubeRule,
 };
 
+use crate::enforcer::{
+    read_recent_activity_log, ENFORCER_LOG_PATH, ENFORCER_LOG_ROTATED_PATH,
+};
 use crate::heartbeat::{query_pipe_client_pid, HeartbeatCoordinator, PipeClientVerifier};
 
 const PASSCODE_FAIL_BACKOFF_MS: u64 = 3_000;
@@ -186,14 +190,14 @@ impl<P: DataProtector> SharedServiceState<P> {
     ) {
         let tick_out =
             tracker.tick_with_activity(&mut self.state, clock, try_sntp, active_allowance_ids);
-        let notify = tick_out.lock_expired || tick_out.effective_changed;
-        if notify {
+        let rules_changed = tick_out.lock_expired || tick_out.effective_changed;
+        if rules_changed {
             self.state.rules_version += 1;
         }
         if tick_out.should_checkpoint {
             let _ = self.store.save(&self.state);
         }
-        if notify {
+        if rules_changed || tick_out.allowance_sync_due {
             self.broadcast_sync(tracker.trusted_utc());
         }
     }
@@ -214,6 +218,15 @@ impl<P: DataProtector> SharedServiceState<P> {
             AdminRequest::GetStatus => AdminResponse::Status {
                 status: self.to_status(now_mono, trusted_utc),
             },
+            AdminRequest::GetActivityLog { limit } => {
+                let capped = if limit == 0 { 100 } else { limit.min(500) };
+                let entries = read_recent_activity_log(
+                    Path::new(ENFORCER_LOG_PATH),
+                    Path::new(ENFORCER_LOG_ROTATED_PATH),
+                    capped,
+                );
+                AdminResponse::ActivityLog { entries }
+            }
             AdminRequest::UpsertBlock { block } => {
                 if self.state.fail_closed_tamper {
                     return AdminResponse::Error {
@@ -489,15 +502,13 @@ impl<P: DataProtector> SharedServiceState<P> {
                 block_shorts,
                 block_home_feed,
                 block_pip,
+                unlock_method,
+                block_taskmgr,
+                allow_zero_extend_when_locked,
             } => {
                 if self.state.fail_closed_tamper {
                     return AdminResponse::Error {
                         message: "service is in fail-closed tamper state".to_string(),
-                    };
-                }
-                if duration_secs == 0 {
-                    return AdminResponse::Error {
-                        message: "duration_secs must be > 0".to_string(),
                     };
                 }
 
@@ -519,6 +530,7 @@ impl<P: DataProtector> SharedServiceState<P> {
 
                 let want_shorts = block_shorts.unwrap_or(clean_domains.is_empty());
                 let want_home = block_home_feed.unwrap_or(clean_domains.is_empty());
+                let want_taskmgr = block_taskmgr.unwrap_or(true);
                 const QUICK_LOCK_ID: &str = "quick-lock";
 
                 let existing_idx = self
@@ -529,10 +541,21 @@ impl<P: DataProtector> SharedServiceState<P> {
 
                 let action_msg = if let Some(idx) = existing_idx {
                     if self.state.blocks[idx].is_locked_at(trusted_utc) {
+                        if duration_secs == 0 && !allow_zero_extend_when_locked {
+                            return AdminResponse::Error {
+                                message: "duration_secs must be > 0".to_string(),
+                            };
+                        }
                         // Monotonically extend and harden active quick-lock; never weaken.
                         let mut candidate = self.state.blocks[idx].clone();
-                        if let Err(message) = extend_lock_duration(&mut candidate, duration_secs) {
-                            return AdminResponse::Error { message };
+                        if duration_secs > 0 {
+                            if let Err(message) = extend_lock_duration(&mut candidate, duration_secs)
+                            {
+                                return AdminResponse::Error { message };
+                            }
+                        }
+                        if let Some(um) = unlock_method {
+                            candidate.unlock_method = um;
                         }
                         merge_quick_lock_rules(
                             &mut candidate.rule,
@@ -540,6 +563,7 @@ impl<P: DataProtector> SharedServiceState<P> {
                             want_shorts,
                             want_home,
                             block_pip,
+                            want_taskmgr,
                         );
                         if let Err(e) = validate_rule_transition(
                             Some(&self.state.blocks[idx]),
@@ -551,8 +575,17 @@ impl<P: DataProtector> SharedServiceState<P> {
                             };
                         }
                         self.state.blocks[idx] = candidate;
-                        format!("extended quick lock by {duration_secs}s")
+                        if duration_secs > 0 {
+                            format!("extended quick lock by {duration_secs}s")
+                        } else {
+                            "updated active quick lock rules".to_string()
+                        }
                     } else {
+                        if duration_secs == 0 {
+                            return AdminResponse::Error {
+                                message: "duration_secs must be > 0".to_string(),
+                            };
+                        }
                         self.state.blocks[idx] = build_quick_lock_profile(
                             QUICK_LOCK_ID,
                             name,
@@ -561,10 +594,17 @@ impl<P: DataProtector> SharedServiceState<P> {
                             want_shorts,
                             want_home,
                             block_pip,
+                            unlock_method,
+                            want_taskmgr,
                         );
                         format!("started quick lock for {duration_secs}s")
                     }
                 } else {
+                    if duration_secs == 0 {
+                        return AdminResponse::Error {
+                            message: "duration_secs must be > 0".to_string(),
+                        };
+                    }
                     self.state.blocks.push(build_quick_lock_profile(
                         QUICK_LOCK_ID,
                         name,
@@ -573,6 +613,8 @@ impl<P: DataProtector> SharedServiceState<P> {
                         want_shorts,
                         want_home,
                         block_pip,
+                        unlock_method,
+                        want_taskmgr,
                     ));
                     format!("started quick lock for {duration_secs}s")
                 };
@@ -626,7 +668,15 @@ fn merge_quick_lock_rules(
     want_shorts: bool,
     want_home: bool,
     block_pip: bool,
+    want_taskmgr: bool,
 ) {
+    if want_taskmgr {
+        for exe in ["taskmgr.exe", "regedit.exe"] {
+            if !rule.blocked_exes.iter().any(|e| e.eq_ignore_ascii_case(exe)) {
+                rule.blocked_exes.push(exe.to_string());
+            }
+        }
+    }
     if !domains.is_empty() {
         match &mut rule.websites {
             None => {
@@ -670,6 +720,7 @@ fn merge_quick_lock_rules(
     rule.block_pip |= block_pip;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_quick_lock_profile(
     id: &str,
     name: Option<String>,
@@ -678,6 +729,8 @@ fn build_quick_lock_profile(
     block_shorts: bool,
     block_home_feed: bool,
     block_pip: bool,
+    unlock_method: Option<UnlockMethod>,
+    block_taskmgr: bool,
 ) -> BlockProfile {
     let resolved_name = name
         .and_then(|s| {
@@ -686,13 +739,19 @@ fn build_quick_lock_profile(
         })
         .unwrap_or_else(|| "Quick Lock".to_string());
 
+    let blocked_exes = if block_taskmgr {
+        vec!["taskmgr.exe".into(), "regedit.exe".into()]
+    } else {
+        Vec::new()
+    };
+
     BlockProfile {
         id: id.to_string(),
         name: resolved_name,
         enabled: true,
         rule: BlockRule {
             mode: BlockMode::Blocklist,
-            blocked_exes: vec!["taskmgr.exe".into(), "regedit.exe".into()],
+            blocked_exes,
             blocked_window_titles: Vec::new(),
             allowed_browsers: Vec::new(),
             exempt_renderer_exes: Vec::new(),
@@ -715,7 +774,7 @@ fn build_quick_lock_profile(
         lock_type: LockType::Timer {
             remaining_monotonic_secs: duration_secs,
         },
-        unlock_method: UnlockMethod::Unbreakable,
+        unlock_method: unlock_method.unwrap_or(UnlockMethod::Unbreakable),
     }
 }
 
@@ -1504,6 +1563,9 @@ mod tests {
                 block_shorts: Some(true),
                 block_home_feed: None,
                 block_pip: false,
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: false,
             },
             &clock,
             &mut tracker,
@@ -1519,6 +1581,9 @@ mod tests {
                 block_shorts: Some(false), // must NOT weaken existing block_shorts=true
                 block_home_feed: Some(true),
                 block_pip: true,
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: false,
             },
             &clock,
             &mut tracker,
@@ -1544,7 +1609,41 @@ mod tests {
         let web = ql_block.rule.websites.as_ref().unwrap();
         assert_eq!(web.domains, vec!["reddit.com", "news.ycombinator.com"]);
 
-        // Zero duration rejected
+        // Zero-duration BlockSite hardening adds domain without changing duration when allow_zero_extend_when_locked = true
+        let harden_ql = svc_state.handle_admin_request(
+            AdminRequest::StartQuickLock {
+                duration_secs: 0,
+                name: None,
+                domains: vec!["x.com".into()],
+                block_shorts: Some(false),
+                block_home_feed: Some(false),
+                block_pip: false,
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: true,
+            },
+            &clock,
+            &mut tracker,
+        );
+        assert!(matches!(harden_ql, AdminResponse::Ok { .. }));
+        let ql_after = svc_state
+            .state
+            .blocks
+            .iter()
+            .find(|b| b.id == "quick-lock")
+            .unwrap();
+        assert_eq!(
+            ql_after.lock_type,
+            LockType::Timer {
+                remaining_monotonic_secs: 1500
+            }
+        );
+        assert_eq!(
+            ql_after.rule.websites.as_ref().unwrap().domains,
+            vec!["reddit.com", "news.ycombinator.com", "x.com"]
+        );
+
+        // Zero duration rejected when not allow_zero_extend_when_locked
         let zero_ql = svc_state.handle_admin_request(
             AdminRequest::StartQuickLock {
                 duration_secs: 0,
@@ -1553,6 +1652,9 @@ mod tests {
                 block_shorts: None,
                 block_home_feed: None,
                 block_pip: false,
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: false,
             },
             &clock,
             &mut tracker,

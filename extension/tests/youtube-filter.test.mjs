@@ -10,8 +10,12 @@ import { computePongHmac } from "../src/shared/hmac.ts";
 import { FAIL_CLOSED_TIMEOUT_MS, FailClosedGuard } from "../src/shared/fallback.ts";
 import {
   classifyYoutubeUrl,
+  evaluateWebsiteAccess,
   evaluateYoutubeAccess,
+  hostMatchesDomain,
+  isPipBlockActive,
   isRestrictedSettingsUrl,
+  normalizeDomain,
 } from "../src/shared/rules.ts";
 import {
   extractFromNavigateDetail,
@@ -50,13 +54,29 @@ test("manifest.json validation across chromium-mv3, chromium-mv2, and gecko-mv2"
     fs.readFileSync(path.join(distDir, "gecko-mv2", "manifest.json"), "utf8")
   );
   assert.equal(gecko.manifest_version, 2);
-  assert.equal(gecko.browser_specific_settings.gecko.id, "blocker@local");
+  assert.equal(gecko.browser_specific_settings.gecko.id, "deadbolt@deadbolt.invalid");
+  assert.deepEqual(gecko.browser_specific_settings.gecko.data_collection_permissions, {
+    required: ["none"],
+  });
   assert.equal(gecko.background.persistent, true);
   assert.ok(gecko.web_accessible_resources.includes("yt-main.js"));
 
   for (const target of ["chromium-mv3", "chromium-mv2", "gecko-mv2"]) {
-    for (const file of ["background.js", "yt-main.js", "yt-isolated.js", "blocked.html", "blocked.js"]) {
-      assert.ok(fs.existsSync(path.join(distDir, target, file)), `missing ${target}/${file}`);
+    for (const file of [
+      "background.js",
+      "yt-main.js",
+      "yt-isolated.js",
+      "site-main.js",
+      "site-isolated.js",
+      "blocked.html",
+      "blocked.js",
+    ]) {
+      const fullPath = path.join(distDir, target, file);
+      assert.ok(fs.existsSync(fullPath), `missing ${target}/${file}`);
+      if (file.endsWith(".js")) {
+        const contents = fs.readFileSync(fullPath, "utf8");
+        assert.ok(!/\binnerHTML\b/.test(contents), `${target}/${file} must not contain innerHTML`);
+      }
     }
   }
 });
@@ -214,7 +234,7 @@ test("YouTube blocklist filtering across /watch, /shorts, /live, /@handle, /chan
 test("WebCrypto HMAC-SHA256 matches Node crypto HMAC", async () => {
   const secretHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   const nonce = "a1b2c3d4e5f60718";
-  const extId = "blocker@local";
+  const extId = "deadbolt@deadbolt.invalid";
 
   const actual = await computePongHmac(secretHex, nonce, extId);
   const expected = crypto
@@ -228,11 +248,11 @@ test("WebCrypto HMAC-SHA256 matches Node crypto HMAC", async () => {
   const vecActual = await computePongHmac(
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     "deadbeefcafebabe",
-    "blocker@local"
+    "deadbolt@deadbolt.invalid"
   );
   assert.equal(
     vecActual,
-    "84028e1f5c5fb5931662ab05e74e410499cf6eb056afb35cb4343e1fd157c50c"
+    "f54f5591a7af3d30126088002e934a1667ad2073b9af5ff7b26223f156f26d66"
   );
 });
 
@@ -746,4 +766,143 @@ test("block_live flag blocks /live independently even when channel is allowliste
     }).action,
     "allow"
   );
+});
+
+test("Website allowlist/blocklist filtering and domain normalization", () => {
+  assert.equal(normalizeDomain("https://www.Reddit.com/r/rust"), "reddit.com");
+  assert.equal(normalizeDomain("*.x.com"), "x.com");
+  assert.equal(hostMatchesDomain("old.reddit.com", "reddit.com"), true);
+  assert.equal(hostMatchesDomain("notreddit.com", "reddit.com"), false);
+
+  const blocklist = {
+    mode: "blocklist",
+    domains: ["reddit.com", "x.com"],
+  };
+  assert.equal(
+    evaluateWebsiteAccess(blocklist, "https://old.reddit.com/r/rust").action,
+    "block"
+  );
+  assert.equal(
+    evaluateWebsiteAccess(blocklist, "https://docs.rs/").action,
+    "allow"
+  );
+
+  const allowlist = {
+    mode: "allowlist",
+    domains: ["wikipedia.org", "github.com"],
+  };
+  assert.equal(
+    evaluateWebsiteAccess(allowlist, "https://en.wikipedia.org/wiki/Rust").action,
+    "allow"
+  );
+  assert.equal(
+    evaluateWebsiteAccess(allowlist, "https://twitch.tv/").action,
+    "block"
+  );
+  // Extension/internal URLs are not blocked as websites
+  assert.equal(
+    evaluateWebsiteAccess(allowlist, "chrome-extension://abc/blocked.html").action,
+    "allow"
+  );
+
+  assert.equal(
+    isPipBlockActive({
+      locked: true,
+      blocked_exes: [],
+      blocked_window_titles: [],
+      block_pip: true,
+    }),
+    true
+  );
+  assert.equal(
+    isPipBlockActive({
+      locked: false,
+      blocked_exes: [],
+      blocked_window_titles: [],
+      block_pip: true,
+    }),
+    false
+  );
+});
+
+test("YouTube blocklist with empty channel_ids/handles allows /watch immediately and still blocks /shorts", () => {
+  const shortsOnlyBlocklist = {
+    mode: "blocklist",
+    channel_ids: [],
+    handles: [],
+    block_home_feed: false,
+    block_shorts: true,
+    block_search: false,
+    block_embeds: false,
+  };
+
+  assert.equal(
+    evaluateYoutubeAccess(shortsOnlyBlocklist, {
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      channelId: null,
+    }).action,
+    "allow"
+  );
+
+  assert.equal(
+    evaluateYoutubeAccess(shortsOnlyBlocklist, {
+      url: "https://www.youtube.com/shorts/abc123",
+      channelId: null,
+    }).action,
+    "block"
+  );
+
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, {
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      channelId: null,
+    }).action,
+    "pending"
+  );
+});
+
+test("FailClosedGuard defers 2-second timeout while tab is hidden (MMB background tab) and starts when visible", () => {
+  let hidden = true;
+  let scheduledCb = null;
+  let clearedCount = 0;
+  let pendingCount = 0;
+  let blockedReason = null;
+
+  const guard = new FailClosedGuard({
+    isHidden: () => hidden,
+    timerHost: {
+      setTimeout(cb) {
+        scheduledCb = cb;
+        return 42;
+      },
+      clearTimeout() {
+        clearedCount += 1;
+        scheduledCb = null;
+      },
+    },
+    onPending: () => {
+      pendingCount += 1;
+    },
+    onAllow: () => {},
+    onBlock: (reason) => {
+      blockedReason = reason;
+    },
+  });
+
+  const ctx = { url: "https://www.youtube.com/watch?v=bgTab123", channelId: null };
+  guard.evaluate(ALLOWLIST_RULE, ctx);
+  assert.equal(pendingCount, 1);
+  assert.equal(scheduledCb, null);
+  assert.equal(blockedReason, null);
+
+  // Tab becomes visible -> 2s timer starts
+  hidden = false;
+  guard.evaluate(ALLOWLIST_RULE, ctx);
+  assert.equal(typeof scheduledCb, "function");
+
+  // Tab hidden again before timeout -> timer cleared/paused
+  hidden = true;
+  guard.evaluate(ALLOWLIST_RULE, ctx);
+  assert.equal(clearedCount, 1);
+  assert.equal(scheduledCb, null);
 });

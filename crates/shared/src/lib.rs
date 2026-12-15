@@ -17,5 +17,5 @@ pub const STATE_FILE: &str = r"C:\ProgramData\Blocker\state.json";
 pub const STATE_KEY_FILE: &str = r"C:\ProgramData\Blocker\state.key.dpapi";
 pub const INSTALL_DIR: &str = r"C:\Program Files\Blocker";
 pub const NMH_HOST_NAME: &str = "com.blocker.host";
-pub const GECKO_EXT_ID: &str = "blocker@local";
+pub const GECKO_EXT_ID: &str = "deadbolt@deadbolt.invalid";
 pub const CHROMIUM_EXT_ID: &str = "plmkcidmcagfgedhbmibhfkfhmajdgfl";

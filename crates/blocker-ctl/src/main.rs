@@ -12,7 +12,9 @@ use shared::os::{ProcessEnumerator, WindowEnumerator};
 use shared::protocol::{
     read_frame, write_frame, AdminRequest, AdminResponse, UnlockChallengeInfo,
 };
-use shared::schema::{BlockProfile, BlockRule, EffectiveRule, LockType, UnlockMethod};
+use shared::schema::{
+    normalize_domain, BlockProfile, BlockRule, EffectiveRule, LockType, UnlockMethod,
+};
 use shared::PIPE_ADMIN;
 
 #[derive(Parser)]
@@ -84,6 +86,13 @@ fn validate_rule_syntax(rule: &BlockRule) -> Result<()> {
         for handle in &yt.handles {
             if !handle.starts_with('@') || handle.len() < 2 {
                 bail!("invalid YouTube handle '{handle}' (expected '@handle')");
+            }
+        }
+    }
+    if let Some(web) = &rule.websites {
+        for d in &web.domains {
+            if normalize_domain(d).is_none() {
+                bail!("invalid website domain '{d}' (expected e.g. 'reddit.com')");
             }
         }
     }
@@ -225,7 +234,7 @@ fn main() -> Result<()> {
                     AdminResponse::Error { message } => {
                         bail!("service error: {message}");
                     }
-                    AdminResponse::UnlockChallenge { .. } => {}
+                    AdminResponse::UnlockChallenge { .. } | AdminResponse::ActivityLog { .. } => {}
                 }
             }
         }
@@ -241,7 +250,9 @@ fn main() -> Result<()> {
                     );
                 }
                 AdminResponse::Error { message } => bail!("rejected by blocker-svc: {message}"),
-                AdminResponse::Status { .. } | AdminResponse::UnlockChallenge { .. } => {}
+                AdminResponse::Status { .. }
+                | AdminResponse::UnlockChallenge { .. }
+                | AdminResponse::ActivityLog { .. } => {}
             }
         }
         Commands::Extend { block, seconds } => {
@@ -258,7 +269,8 @@ fn main() -> Result<()> {
                             .context("no locked block found; specify --block <id>")?
                     }
                     AdminResponse::Error { message } => bail!("service error: {message}"),
-                    AdminResponse::UnlockChallenge { .. } => bail!("unexpected response"),
+                    AdminResponse::UnlockChallenge { .. }
+                    | AdminResponse::ActivityLog { .. } => bail!("unexpected response"),
                 },
             };
             match send_admin_request(&AdminRequest::ExtendBlock {
@@ -272,7 +284,9 @@ fn main() -> Result<()> {
                     );
                 }
                 AdminResponse::Error { message } => bail!("rejected by blocker-svc: {message}"),
-                AdminResponse::Status { .. } | AdminResponse::UnlockChallenge { .. } => {}
+                AdminResponse::Status { .. }
+                | AdminResponse::UnlockChallenge { .. }
+                | AdminResponse::ActivityLog { .. } => {}
             }
         }
         Commands::Unlock { block, response } => {
@@ -421,6 +435,8 @@ mod tests {
                     block_embeds: true,
                     block_live: false,
                 }),
+                websites: None,
+                block_pip: false,
             },
             lock_type: LockType::Timer {
                 remaining_monotonic_secs: 3600,

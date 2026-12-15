@@ -8,7 +8,7 @@
   - State Directory: `C:\ProgramData\Blocker\` (`state.json`, DPAPI-sealed HMAC key)
   - Install Directory: `C:\Program Files\Blocker\`
   - Native Messaging Host: `com.blocker.host` (`blocker-nmh.exe`)
-  - Gecko Extension ID: `blocker@local`
+  - Gecko Extension ID: `deadbolt@deadbolt.invalid`
 
 ## Standing Engineering Rules
 1. **Native Rust Core**: All core services (`blocker-svc`, `blocker-watchdog`), native messaging host (`blocker-nmh`), CLI (`blocker-ctl`), and optional desktop GUI (`blocker-ui`) must be written in stable Rust targeting `x86_64-pc-windows-msvc`. No Electron, WebView, Python runtime, or external database server.

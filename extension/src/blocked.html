@@ -8,11 +8,34 @@
 </head>
 <body>
   <main class="card">
-    <div class="badge">DEADBOLT</div>
+    <div class="card-header">
+      <div class="brand">
+        <svg width="20" height="20" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="2" y="2.5" width="8" height="11" rx="2" fill="#E85D2A" />
+          <rect x="10" y="6.2" width="4.5" height="3.6" rx="1" fill="#E85D2A" />
+          <circle cx="6" cy="6.6" r="1.5" fill="#141412" />
+          <rect x="5.3" y="7.4" width="1.4" height="3.8" fill="#141412" />
+        </svg>
+        <span class="brand-name">DEADBOLT</span>
+      </div>
+      <span id="lock-pill" class="badge">LOCKED</span>
+    </div>
+
     <h1>Access Blocked</h1>
     <p id="reason">This YouTube channel or page is blocked by your active Deadbolt lock.</p>
+
+    <div class="countdown-box">
+      <span class="countdown-label">TIME REMAINING</span>
+      <span id="lock-countdown" class="countdown-value">--:--:--</span>
+    </div>
+
     <div class="meta">
       <div><span>Target:</span> <code id="target-url">—</code></div>
+    </div>
+
+    <div class="actions">
+      <button id="go-back-btn" type="button" class="btn">Go Back</button>
+      <span class="restore-note">This page restores automatically when the lock ends.</span>
     </div>
   </main>
   <script src="blocked.js"></script>

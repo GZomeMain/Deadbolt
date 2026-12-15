@@ -136,6 +136,8 @@ fn load_initial_state<P: shared::os::DataProtector>(
                         allowed_browsers: vec![],
                         exempt_renderer_exes: vec![],
                         youtube: None,
+                        websites: None,
+                        block_pip: false,
                     },
                     lock_type: LockType::Timer {
                         remaining_monotonic_secs: 365 * 24 * 3600,
@@ -219,12 +221,13 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
         }
 
         let now_mono = clock.monotonic_ms();
-        let (has_active_or_allowance, blocks_snapshot, yt_active) = {
+        let (has_active_or_allowance, blocks_snapshot, yt_active, active_hosts) = {
             let guard = shared.lock().unwrap();
             let (ref svc_state, _) = *guard;
             let any_enabled = svc_state.state.fail_closed_tamper
                 || svc_state.state.blocks.iter().any(|b| b.enabled);
             let yt_active = svc_state.heartbeat.any_youtube_active(now_mono);
+            let active_hosts = svc_state.heartbeat.active_hosts(now_mono);
             (
                 any_enabled,
                 if any_enabled {
@@ -233,6 +236,7 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
                     Vec::new()
                 },
                 yt_active,
+                active_hosts,
             )
         };
 
@@ -246,7 +250,7 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
         };
 
         let active_allowances = if let Some((ref procs, ref wins)) = snapshot {
-            detect_active_allowances(&blocks_snapshot, procs, wins, yt_active)
+            detect_active_allowances(&blocks_snapshot, procs, wins, yt_active, &active_hosts)
         } else {
             HashSet::new()
         };

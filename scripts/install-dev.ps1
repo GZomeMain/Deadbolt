@@ -77,6 +77,7 @@ $chromiumJson | ConvertTo-Json -Depth 5 | Set-Content -Path $ChromiumManifestDst
 
 $mozillaJson = Get-Content (Join-Path $RepoRoot "manifests\nmh-mozilla.json") -Raw | ConvertFrom-Json
 $mozillaJson.path = $InstalledNmh
+$mozillaJson.allowed_extensions = @("deadbolt@deadbolt.invalid")
 $mozillaJson | ConvertTo-Json -Depth 5 | Set-Content -Path $MozillaManifestDst -Encoding UTF8
 
 # Record expected binary SHA-256 hashes in HKLM\SOFTWARE\Deadbolt\Integrity

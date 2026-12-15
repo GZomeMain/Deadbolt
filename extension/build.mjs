@@ -8,6 +8,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcDir = path.join(__dirname, "src");
 const distDir = path.join(__dirname, "dist");
 const keyFile = path.join(__dirname, "chromium-public-key.spki.b64");
+const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
+const EXT_VERSION = pkgJson.version || "0.2.0";
 
 function getOrCreateDeterministicChromiumKey() {
   let keyB64;
@@ -41,7 +43,7 @@ function buildManifests(keyB64) {
   const mv3 = {
     manifest_version: 3,
     name: "Deadbolt",
-    version: "0.1.0",
+    version: EXT_VERSION,
     description: "Deadbolt website, YouTube channel, PiP, and fail-closed browser heartbeat enforcer.",
     key: keyB64,
     permissions: ["nativeMessaging", "tabs", "storage", "webNavigation"],
@@ -94,7 +96,7 @@ function buildManifests(keyB64) {
   const mv2Base = {
     manifest_version: 2,
     name: "Deadbolt",
-    version: "0.1.0",
+    version: EXT_VERSION,
     description: "Deadbolt website, YouTube channel, PiP, and fail-closed browser heartbeat enforcer.",
     permissions: ["nativeMessaging", "tabs", "storage", "webNavigation", ...ALL_URLS_MATCHES],
     browser_action: {
@@ -137,8 +139,11 @@ function buildManifests(keyB64) {
     ...mv2Base,
     browser_specific_settings: {
       gecko: {
-        id: "blocker@local",
+        id: "deadbolt@deadbolt.invalid",
         strict_min_version: "109.0",
+        data_collection_permissions: {
+          required: ["none"],
+        },
       },
     },
   };

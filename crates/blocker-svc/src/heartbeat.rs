@@ -7,7 +7,6 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use shared::browser::identify_browser;
 use shared::hmac_auth::{generate_nonce_hex, generate_session_secret, verify_pong_hmac};
 use shared::os::ProcessInfo;
 use shared::protocol::{
@@ -22,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use crate::enforcer::EnforcementAction;
+use crate::enforcer::{identify_known_browser, EnforcementAction};
 
 pub const HEARTBEAT_PING_INTERVAL_MS: u64 = 3_000;
 pub const HEARTBEAT_PONG_TIMEOUT_MS: u64 = 2_000;
@@ -399,7 +398,10 @@ impl HeartbeatCoordinator {
             }
             HbClientMessage::StartBlock { .. }
             | HbClientMessage::StartQuickLock { .. }
-            | HbClientMessage::RequestSync { .. } => {
+            | HbClientMessage::RequestSync { .. }
+            | HbClientMessage::ExtendBlock { .. }
+            | HbClientMessage::BlockSite { .. }
+            | HbClientMessage::OpenUi { .. } => {
                 log_hb_debug("[BlockerHB] ignoring admin-only client message on heartbeat pipe");
                 (0, Vec::new())
             }
@@ -448,7 +450,7 @@ impl HeartbeatCoordinator {
         let mut active_root_pids = HashSet::new();
 
         for proc_info in processes {
-            let Some(sig) = identify_browser(proc_info) else {
+            let Some(sig) = identify_known_browser(proc_info) else {
                 continue;
             };
             let is_blocked_exe = rule.blocked_exes.iter().any(|b| {
@@ -479,7 +481,7 @@ impl HeartbeatCoordinator {
             // Is this a root browser process (parent is NOT the same browser)?
             let parent_is_same_browser = by_pid
                 .get(&proc_info.parent_pid)
-                .and_then(|parent| identify_browser(parent))
+                .and_then(|parent| identify_known_browser(parent))
                 .map(|psig| psig.canonical_exe == sig.canonical_exe)
                 .unwrap_or(false);
 
@@ -995,5 +997,48 @@ mod tests {
         );
         assert_eq!(pid, 0);
         assert!(admin_replies.is_empty());
+    }
+
+    #[test]
+    fn evaluate_timeouts_ignores_electron_with_browser_product_name_or_flags() {
+        let rule = test_rule();
+        let procs = vec![
+            browser_proc(10, 4, "explorer.exe"),
+            ProcessInfo {
+                pid: 800,
+                parent_pid: 10,
+                creation_time_100ns: 100,
+                exe_name: "antigravity.exe".into(),
+                full_path: r"C:\Apps\Antigravity\antigravity.exe".into(),
+                cmdline: Some(r#""antigravity.exe""#.into()),
+                original_filename: Some("electron.exe".into()),
+                product_name: Some("Zen".into()),
+            },
+            ProcessInfo {
+                pid: 801,
+                parent_pid: 800,
+                creation_time_100ns: 101,
+                exe_name: "antigravity.exe".into(),
+                full_path: r"C:\Apps\Antigravity\antigravity.exe".into(),
+                cmdline: Some(r#""antigravity.exe" --type=renderer"#.into()),
+                original_filename: Some("electron.exe".into()),
+                product_name: Some("Chromium".into()),
+            },
+            ProcessInfo {
+                pid: 802,
+                parent_pid: 800,
+                creation_time_100ns: 102,
+                exe_name: "antigravity.exe".into(),
+                full_path: r"C:\Apps\Antigravity\antigravity.exe".into(),
+                cmdline: Some(r#""antigravity.exe" --type=gpu-process"#.into()),
+                original_filename: Some("electron.exe".into()),
+                product_name: Some("Chromium".into()),
+            },
+        ];
+
+        let mut hb = HeartbeatCoordinator::new();
+        assert!(hb.evaluate_timeouts(&rule, &procs, 1_000).is_empty());
+        assert!(hb.evaluate_timeouts(&rule, &procs, 30_000).is_empty());
+        assert!(hb.heartbeat_statuses(30_000).is_empty());
     }
 }

@@ -1,11 +1,10 @@
 ; Deadbolt Inno Setup Installer Script
 ; Packages release Rust binaries, Native Messaging manifests, signed Gecko XPI, and Windows services.
-; Note: Zen policies.json uses Extension ID "deadbolt@deadbolt.invalid" per installer specification
-; (whereas extension/build.mjs and manifests/nmh-mozilla.json currently reference "blocker@local").
+; Zen policies.json, extension/build.mjs, and manifests/nmh-mozilla.json use Extension ID "deadbolt@deadbolt.invalid".
 
 #define MyAppName "Deadbolt"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 #define MyAppExeName "blocker-ui.exe"
 #define GeckoPolicyExtId "deadbolt@deadbolt.invalid"
@@ -32,7 +31,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Dirs]
-Name: "{commonappdata}\Blocker"; Permissions: admins-read system-full
+Name: "{commonappdata}\Blocker"; Permissions: admins-readexec system-full
+Name: "{app}\chrome-ext"; Permissions: users-readexec
 
 [Files]
 Source: "..\target\release\blocker-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -40,9 +40,10 @@ Source: "..\target\release\blocker-watchdog.exe"; DestDir: "{app}"; Flags: ignor
 Source: "..\target\release\blocker-nmh.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\blocker-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\blocker-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\manifests\nmh-chromium.json"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\manifests\nmh-mozilla.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\extension\dist\signed\deadbolt.xpi"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ConfigureInstalledArtifacts
+Source: "..\manifests\nmh-chromium.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\manifests\nmh-mozilla.json"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: ConfigureInstalledArtifacts
+Source: "..\extension\dist\signed\deadbolt.xpi"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\extension\dist\chromium-mv3\*"; DestDir: "{app}\chrome-ext"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\extension\dist\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\scripts\*"; DestDir: "{app}\scripts"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
@@ -51,10 +52,10 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKLM; Subkey: "SOFTWARE\Google\Chrome\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
-Root: HKLM; Subkey: "SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
-Root: HKLM; Subkey: "SOFTWARE\Chromium\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey; Check: ChromiumManifestInstalled
+Root: HKLM; Subkey: "SOFTWARE\Google\Chrome\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Chromium\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Mozilla\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-mozilla.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Deadbolt\Integrity"; Flags: uninsdeletekey
 
@@ -78,11 +79,6 @@ Filename: "sc.exe"; Parameters: "delete BlockerWatchdog"; Flags: runhidden waitu
 Filename: "sc.exe"; Parameters: "delete BlockerSvc"; Flags: runhidden waituntilterminated; RunOnceId: "DelSvc"
 
 [Code]
-function ChromiumManifestInstalled: Boolean;
-begin
-  Result := FileExists(ExpandConstant('{app}\nmh-chromium.json'));
-end;
-
 procedure RewriteManifestPath(const ManifestPath, NmhExePath: string);
 var
   RawContent: AnsiString;

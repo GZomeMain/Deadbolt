@@ -145,7 +145,7 @@ $GeckoPolicyObj = @{
         DisableProfileImport = $true
         DisableDeveloperTools = $true
         ExtensionSettings = @{
-            "blocker@local" = @{
+            "deadbolt@deadbolt.invalid" = @{
                 installation_mode = if ([string]::IsNullOrWhiteSpace($GeckoXpiPath)) { "normal_installed" } else { "force_installed" }
                 install_url = if ([string]::IsNullOrWhiteSpace($GeckoXpiPath)) { "file:///C:/Program%20Files/Blocker/extension/gecko-mv2.xpi" } else { $GeckoXpiPath }
             }

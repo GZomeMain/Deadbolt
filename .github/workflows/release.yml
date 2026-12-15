@@ -38,6 +38,24 @@ jobs:
         shell: pwsh
         run: cargo build --workspace --release
 
+      - name: Sign Gecko extension (optional if AMO secrets configured)
+        shell: pwsh
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:AMO_JWT_ISSUER) -and -not [string]::IsNullOrWhiteSpace($env:AMO_JWT_SECRET)) {
+            New-Item -ItemType Directory -Force -Path "extension/dist/signed" | Out-Null
+            npx web-ext sign --channel unlisted --source-dir "extension/dist/gecko-mv2" --artifacts-dir "extension/dist/signed" --api-key $env:AMO_JWT_ISSUER --api-secret $env:AMO_JWT_SECRET
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $xpi = Get-ChildItem -Path "extension/dist/signed" -Filter "*.xpi" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($xpi -and $xpi.Name -ne "deadbolt.xpi") {
+              Copy-Item -Force $xpi.FullName "extension/dist/signed/deadbolt.xpi"
+            }
+          } else {
+            Write-Host "AMO_JWT_ISSUER / AMO_JWT_SECRET not set; skipping Gecko XPI signing."
+          }
+
       - name: Compile Inno Setup installer
         shell: pwsh
         run: |
@@ -51,7 +69,10 @@ jobs:
               $iscc = $defaultPath
             }
           }
-          & $iscc "/DMyAppVersion=$env:GITHUB_REF_NAME" installer/deadbolt.iss
+          $tag = $env:GITHUB_REF_NAME
+          $cleanVer = $tag.TrimStart('v', 'V')
+          New-Item -ItemType Directory -Force -Path "target/installer" | Out-Null
+          & $iscc "/DMyAppVersion=$cleanVer" "/Otarget/installer" "/FDeadbolt-Setup-$tag" installer/deadbolt.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate SHA256SUMS.txt

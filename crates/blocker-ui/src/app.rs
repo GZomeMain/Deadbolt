@@ -1,16 +1,21 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Rounding, Stroke, Vec2};
 use shared::hmac_auth::{generate_nonce_hex, hash_passcode};
-use shared::protocol::{BrowserHeartbeatStatus, ServiceStatus, UnlockChallengeInfo};
+use shared::protocol::{ActivityLogEntry, ServiceStatus, UnlockChallengeInfo};
 use shared::schema::{
-    AllowedBrowser, BlockMode, BlockProfile, BlockRule, BrowserEngine, ExemptRenderer, LockType,
-    UnlockMethod, YoutubeRule,
+    format_target_summary, normalize_domain, AllowedBrowser, BlockMode, BlockProfile, BlockRule,
+    BrowserEngine, ExemptRenderer, LockType, UnlockMethod, WebsiteRule, YoutubeRule,
 };
 
+use crate::activity::{ActivityFilter, DryRunRow};
+use crate::diagnostics::{
+    collect_system_diagnostics, set_autostart_enabled, SvcHealthState, SystemDiagnostics,
+    WinRegistryStore,
+};
 use crate::guards::RandomTextInputGuard;
 use crate::ipc_client::{AdminIpcClient, IpcCommand, IpcEvent};
 use crate::prefs::{
@@ -21,6 +26,9 @@ use crate::theme::{
     self, ACCENT_CRIMSON, ACCENT_OCHRE, ACCENT_SAGE, ACCENT_VERMILION, BG_CANVAS, BG_PANEL,
     BG_ROW, BG_TOPBAR, BORDER_PANEL, DIVIDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::tray::{
+    acquire_single_instance, play_alert_chime, SingleInstanceGuard, TrayAction, TrayController,
+};
 use crate::updater::{
     self, can_install_update, InstallResult, ReleaseInfo, UpdateCheckResult, CURRENT_VERSION,
 };
@@ -30,12 +38,14 @@ use crate::youtube_resolve::{resolve_youtube_input, ResolvedChannel};
 pub(crate) enum NavView {
     Home,
     Blocks,
+    Activity,
     Browsers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditorSubTab {
     Apps,
+    Websites,
     YouTube,
     ScheduleAndTimer,
     Unlock,
@@ -76,6 +86,7 @@ enum UnlockModalState {
 pub(crate) struct BlockEditorState {
     pub is_new: bool,
     pub profile: BlockProfile,
+    pub live_baseline: Option<BlockProfile>,
     pub sub_tab: EditorSubTab,
     pub timer_hours: u64,
     pub timer_mins: u64,
@@ -133,9 +144,12 @@ impl BlockEditorState {
             _ => (25, 5, 4),
         };
 
+        let live_baseline = (!is_new).then(|| profile.clone());
+
         Self {
             is_new,
             profile,
+            live_baseline,
             sub_tab: EditorSubTab::Apps,
             timer_hours,
             timer_mins,
@@ -151,6 +165,17 @@ impl BlockEditorState {
             passcode_new: String::new(),
             passcode_confirm: String::new(),
         }
+    }
+
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        self.is_new
+            || self
+                .live_baseline
+                .as_ref()
+                .map(|b| b != &self.profile)
+                .unwrap_or(false)
+            || !self.passcode_new.is_empty()
+            || !self.passcode_confirm.is_empty()
     }
 }
 
@@ -175,6 +200,7 @@ pub struct DeadboltApp {
     pub(crate) custom_exe_input: String,
     pub(crate) custom_title_input: String,
     pub(crate) custom_exempt_input: String,
+    pub(crate) website_input: String,
 
     // YouTube resolver
     pub(crate) yt_input: String,
@@ -189,12 +215,43 @@ pub struct DeadboltApp {
     pub(crate) quick_block_shorts: bool,
     pub(crate) quick_block_home: bool,
     pub(crate) quick_block_taskmgr: bool,
+    pub(crate) quick_block_pip: bool,
+    pub(crate) quick_blocked_sites: String,
     pub(crate) quick_unlock_kind: usize, // 0=RandomText, 1=Cooldown, 2=Unbreakable
     pub(crate) quick_random_chars: usize,
     pub(crate) quick_cooldown_secs: u64,
 
     // Server-backed unlock modal
     unlock_modal: Option<UnlockModalState>,
+
+    // Tray & Single-instance
+    tray: TrayController,
+    _single_instance: SingleInstanceGuard,
+    allow_exit: bool,
+    window_hidden: bool,
+    pub(crate) settings_open: bool,
+
+    // Activity Log & Dry-Run Simulator
+    pub(crate) activity_log: Vec<ActivityLogEntry>,
+    pub(crate) activity_error: Option<String>,
+    pub(crate) activity_filter: ActivityFilter,
+    pub(crate) activity_search: String,
+    pub(crate) activity_last_fetch: Instant,
+    pub(crate) dry_run_target_id: String,
+    pub(crate) dry_run_profile_name: Option<String>,
+    pub(crate) dry_run_scan_meta: Option<(usize, usize)>,
+    pub(crate) dry_run_results: Option<Result<Vec<DryRunRow>, String>>,
+
+    // Search & filter UX
+    pub(crate) profile_search: String,
+    pub(crate) apps_running_only: bool,
+
+    // Inline duration overrides on Home (per block_id)
+    pub(crate) profile_start_mins: HashMap<String, String>,
+    pub(crate) active_extend_mins: HashMap<String, String>,
+
+    // System / NMH / Service diagnostics
+    pub(crate) diagnostics: SystemDiagnostics,
 
     // In-app GitHub Releases updater
     update_check_rx: Option<Receiver<UpdateCheckResult>>,
@@ -209,6 +266,13 @@ pub struct DeadboltApp {
 
 impl DeadboltApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let tray = TrayController::spawn(cc.egui_ctx.clone());
+        let Some(single_instance) = acquire_single_instance(&cc.egui_ctx, tray.action_sender())
+        else {
+            tray.shutdown();
+            std::process::exit(0);
+        };
+
         let prefs = UiPrefs::load();
         theme::apply_precision_theme(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -216,8 +280,23 @@ impl DeadboltApp {
 
         let ipc = AdminIpcClient::spawn(cc.egui_ctx.clone());
         ipc.send(IpcCommand::Refresh);
+        ipc.send(IpcCommand::FetchActivityLog(150));
 
         let update_rx = updater::spawn_update_check(cc.egui_ctx.clone());
+
+        let channel_titles = prefs.channel_titles.clone();
+        let ql = prefs.quick_lock.clone();
+        let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+        let browser_list: Vec<(String, BrowserEngine)> = all_supported_browsers()
+            .into_iter()
+            .map(|b| (b.exe, b.engine))
+            .collect();
+        let browser_refs: Vec<(&str, BrowserEngine)> = browser_list
+            .iter()
+            .map(|(e, eng)| (e.as_str(), *eng))
+            .collect();
+        let diagnostics = collect_system_diagnostics(&browser_refs);
 
         Self {
             ipc,
@@ -234,20 +313,42 @@ impl DeadboltApp {
             custom_exe_input: String::new(),
             custom_title_input: String::new(),
             custom_exempt_input: String::new(),
+            website_input: String::new(),
             yt_input: String::new(),
             yt_resolving: false,
             yt_rx: None,
-            channel_titles: HashMap::new(),
-            quick_name: "Focus Sprint".into(),
-            quick_mins: 30,
-            quick_mins_input: "30".into(),
-            quick_block_shorts: true,
-            quick_block_home: true,
-            quick_block_taskmgr: true,
-            quick_unlock_kind: 0,
-            quick_random_chars: 32,
-            quick_cooldown_secs: 120,
+            channel_titles,
+            quick_name: ql.name,
+            quick_mins: ql.mins,
+            quick_mins_input: ql.mins.to_string(),
+            quick_block_shorts: ql.block_shorts,
+            quick_block_home: ql.block_home,
+            quick_block_taskmgr: ql.block_taskmgr,
+            quick_block_pip: ql.block_pip,
+            quick_blocked_sites: ql.blocked_sites_text,
+            quick_unlock_kind: ql.unlock_kind,
+            quick_random_chars: ql.random_chars,
+            quick_cooldown_secs: ql.cooldown_secs,
             unlock_modal: None,
+            tray,
+            _single_instance: single_instance,
+            allow_exit: false,
+            window_hidden: start_minimized,
+            settings_open: false,
+            activity_log: Vec::new(),
+            activity_error: None,
+            activity_filter: ActivityFilter::All,
+            activity_search: String::new(),
+            activity_last_fetch: Instant::now(),
+            dry_run_target_id: String::new(),
+            dry_run_profile_name: None,
+            dry_run_scan_meta: None,
+            dry_run_results: None,
+            profile_search: String::new(),
+            apps_running_only: false,
+            profile_start_mins: HashMap::new(),
+            active_extend_mins: HashMap::new(),
+            diagnostics,
             update_check_rx: Some(update_rx),
             update_check_manual: false,
             update_checking: true,
@@ -257,6 +358,25 @@ impl DeadboltApp {
             update_installing: false,
             update_install_error: None,
         }
+    }
+
+    pub(crate) fn refresh_diagnostics(&mut self) {
+        let browser_list: Vec<(String, BrowserEngine)> = all_supported_browsers()
+            .into_iter()
+            .map(|b| (b.exe, b.engine))
+            .collect();
+        let browser_refs: Vec<(&str, BrowserEngine)> = browser_list
+            .iter()
+            .map(|(e, eng)| (e.as_str(), *eng))
+            .collect();
+        self.diagnostics = collect_system_diagnostics(&browser_refs);
+    }
+
+    pub(crate) fn has_verified_browser_heartbeat(&self) -> bool {
+        self.service_status
+            .as_ref()
+            .map(|s| s.browser_heartbeats.iter().any(|h| h.verified))
+            .unwrap_or(false)
     }
 
     pub(crate) fn blocks(&self) -> &[BlockProfile] {
@@ -325,30 +445,128 @@ impl DeadboltApp {
 
     fn sync_selection_with_blocks(&mut self) {
         let now = Utc::now();
-        if let Some(ed) = &self.editor {
-            if !ed.is_new {
-                return;
-            }
-        }
-        if let Some(sel_id) = &self.selected_block_id {
-            if let Some(b) = self.find_existing_block(sel_id).cloned() {
-                if self
-                    .editor
-                    .as_ref()
-                    .map(|e| e.profile.id != b.id)
-                    .unwrap_or(true)
+        let blocks = self
+            .service_status
+            .as_ref()
+            .map(|s| s.blocks.as_slice())
+            .unwrap_or(&[]);
+        sync_editor_selection(
+            blocks,
+            &mut self.selected_block_id,
+            &mut self.editor,
+            now,
+        );
+    }
+
+    fn check_lock_transitions(&mut self, next: &ServiceStatus) {
+        let Some(prev) = self.service_status.as_ref() else {
+            return;
+        };
+        let now = Utc::now();
+        for next_b in &next.blocks {
+            if let Some(prev_b) = prev.blocks.iter().find(|b| b.id == next_b.id) {
+                if prev_b.is_locked_at(now) && !next_b.is_locked_at(now) {
+                    let msg = format!("'{}' lock finished.", next_b.name);
+                    self.toast = Some((msg.clone(), false));
+                    if self.prefs.notify_phase_and_expiry {
+                        self.tray.show_balloon("Deadbolt Lock Completed", &msg);
+                        if self.prefs.sound_alerts {
+                            play_alert_chime();
+                        }
+                    }
+                } else if let (
+                    LockType::Routine {
+                        in_break: was_break,
+                        ..
+                    },
+                    LockType::Routine {
+                        in_break: now_break,
+                        remaining_cycles,
+                        ..
+                    },
+                ) = (&prev_b.lock_type, &next_b.lock_type)
                 {
-                    self.editor = Some(BlockEditorState::from_profile(b, false, now));
+                    if next_b.is_locked_at(now) && was_break != now_break {
+                        let (title, body) = if *now_break {
+                            (
+                                "Deadbolt — Break Started",
+                                format!("'{}' entered break phase ({remaining_cycles} cycles left).", next_b.name),
+                            )
+                        } else {
+                            (
+                                "Deadbolt — Work Phase",
+                                format!("'{}' resumed focus work ({remaining_cycles} cycles left).", next_b.name),
+                            )
+                        };
+                        self.toast = Some((body.clone(), false));
+                        if self.prefs.notify_phase_and_expiry {
+                            self.tray.show_balloon(title, &body);
+                            if self.prefs.sound_alerts {
+                                play_alert_chime();
+                            }
+                        }
+                    }
                 }
-                return;
             }
         }
-        if let Some(first) = self.blocks().first().cloned() {
-            self.selected_block_id = Some(first.id.clone());
-            if self.editor.is_none() {
-                self.editor = Some(BlockEditorState::from_profile(first, false, now));
+    }
+
+    fn update_tray_tooltip(&mut self) {
+        let tip = if self.service_error.is_some() {
+            "Deadbolt — Service Offline".to_string()
+        } else if let Some(st) = &self.service_status {
+            if st.locked || st.fail_closed_tamper {
+                let rem = st.effective_rule.remaining_monotonic_secs;
+                if rem > 0 {
+                    format!("Deadbolt — LOCKED ({})", format_hms(rem))
+                } else {
+                    "Deadbolt — LOCKED".to_string()
+                }
+            } else {
+                "Deadbolt — Online (Idle)".to_string()
+            }
+        } else {
+            "Deadbolt — Connecting...".to_string()
+        };
+        self.tray.update_tooltip(&tip);
+    }
+
+    fn handle_tray_and_window(&mut self, ctx: &egui::Context) {
+        for action in self.tray.drain_actions() {
+            match action {
+                TrayAction::ShowWindow => {
+                    self.window_hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::QuickLockMins(mins) => {
+                    self.quick_mins = mins;
+                    self.quick_mins_input = mins.to_string();
+                    self.arm_quick_lock();
+                    if self.window_hidden {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                }
+                TrayAction::QuitApp => {
+                    self.allow_exit = true;
+                    self.tray.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
+            if self.prefs.minimize_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.window_hidden = true;
+            } else {
+                self.tray.shutdown();
+            }
+        }
+
+        self.update_tray_tooltip();
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -356,18 +574,27 @@ impl DeadboltApp {
             match ev {
                 IpcEvent::Status(Ok(st)) => {
                     self.service_error = None;
+                    self.check_lock_transitions(&st);
                     self.service_status = Some(st);
                     self.sync_selection_with_blocks();
                 }
                 IpcEvent::Status(Err(err)) => {
                     self.service_error = Some(err);
                 }
+                IpcEvent::ActivityLog(Ok(entries)) => {
+                    self.activity_error = None;
+                    self.activity_log = entries;
+                }
+                IpcEvent::ActivityLog(Err(err)) => {
+                    self.activity_error = Some(err);
+                }
                 IpcEvent::CommandResult(Ok((msg, st))) => {
                     self.service_error = None;
                     self.toast = Some((msg, false));
                     if let Some(ed) = &mut self.editor {
-                        if st.blocks.iter().any(|b| b.id == ed.profile.id) {
+                        if let Some(updated) = st.blocks.iter().find(|b| b.id == ed.profile.id) {
                             ed.is_new = false;
+                            ed.live_baseline = Some(updated.clone());
                         }
                     }
                     self.service_status = Some(st);
@@ -393,6 +620,8 @@ impl DeadboltApp {
                     Ok(resolved) => {
                         self.channel_titles
                             .insert(resolved.channel_id.clone(), resolved.title.clone());
+                        self.prefs.channel_titles = self.channel_titles.clone();
+                        self.prefs.save();
                         if let Some(ed) = &mut self.editor {
                             let yt = ed.profile.rule.youtube.get_or_insert_with(default_yt_rule);
                             if !yt.channel_ids.contains(&resolved.channel_id) {
@@ -446,14 +675,20 @@ impl DeadboltApp {
                             ));
                         }
                     }
+                    UpdateCheckResult::NoReleasesYet => {
+                        self.available_update = None;
+                        if manual {
+                            self.toast = Some((
+                                format!(
+                                    "Deadbolt v{CURRENT_VERSION} is current (no GitHub releases published yet)."
+                                ),
+                                false,
+                            ));
+                        }
+                    }
                     UpdateCheckResult::Error(err) => {
                         if manual {
-                            let msg = if !updater::is_repo_configured() {
-                                "Update repository is not configured in updater.rs yet.".to_string()
-                            } else {
-                                err
-                            };
-                            self.toast = Some((msg, true));
+                            self.toast = Some((err, true));
                         }
                     }
                 }
@@ -466,8 +701,10 @@ impl DeadboltApp {
                 self.update_installing = false;
                 match res {
                     InstallResult::LaunchedInstaller => {
+                        self.allow_exit = true;
+                        self.tray.shutdown();
+                        self.update_modal = None;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        std::process::exit(0);
                     }
                     InstallResult::Error(err) => {
                         self.update_install_error = Some(err);
@@ -640,11 +877,26 @@ impl DeadboltApp {
         });
     }
 
-    pub(crate) fn arm_quick_lock(&mut self) {
+    pub(crate) fn save_quick_lock_prefs(&mut self) {
+        self.prefs.quick_lock.name = self.quick_name.clone();
+        self.prefs.quick_lock.mins = self.quick_mins;
+        self.prefs.quick_lock.block_shorts = self.quick_block_shorts;
+        self.prefs.quick_lock.block_home = self.quick_block_home;
+        self.prefs.quick_lock.block_taskmgr = self.quick_block_taskmgr;
+        self.prefs.quick_lock.block_pip = self.quick_block_pip;
+        self.prefs.quick_lock.blocked_sites_text = self.quick_blocked_sites.clone();
+        self.prefs.quick_lock.unlock_kind = self.quick_unlock_kind;
+        self.prefs.quick_lock.random_chars = self.quick_random_chars;
+        self.prefs.quick_lock.cooldown_secs = self.quick_cooldown_secs;
+        self.prefs.save();
+    }
+
+    pub(crate) fn build_quick_lock_profile(&mut self) -> BlockProfile {
         if let Ok(parsed) = self.quick_mins_input.trim().parse::<u64>() {
             self.quick_mins = parsed.clamp(1, 1440);
         }
         self.quick_mins_input = self.quick_mins.to_string();
+        self.save_quick_lock_prefs();
 
         let unlock_method = match self.quick_unlock_kind {
             0 => UnlockMethod::RandomText {
@@ -660,10 +912,25 @@ impl DeadboltApp {
             exes.push("taskmgr.exe".into());
             exes.push("regedit.exe".into());
         }
-        let block = BlockProfile {
-            id: format!("quick-{}", Utc::now().timestamp() % 100_000),
+        let mut quick_domains = Vec::new();
+        for token in self
+            .quick_blocked_sites
+            .split(|c: char| c == ',' || c.is_whitespace())
+        {
+            if let Some(norm) = normalize_domain(token) {
+                if !quick_domains.contains(&norm) {
+                    quick_domains.push(norm);
+                }
+            }
+        }
+        let websites = (!quick_domains.is_empty()).then(|| WebsiteRule {
+            mode: BlockMode::Blocklist,
+            domains: quick_domains,
+        });
+        BlockProfile {
+            id: "quick-lock".into(),
             name: if self.quick_name.trim().is_empty() {
-                "Focus Sprint".into()
+                "Quick Lock".into()
             } else {
                 self.quick_name.trim().to_string()
             },
@@ -684,15 +951,46 @@ impl DeadboltApp {
                     block_embeds: false,
                     block_live: false,
                 }),
+                websites,
+                block_pip: self.quick_block_pip,
             },
             lock_type: LockType::Timer {
                 remaining_monotonic_secs: self.quick_mins.max(1) * 60,
             },
             unlock_method,
-        };
+        }
+    }
+
+    pub(crate) fn arm_quick_lock(&mut self) {
+        let block = self.build_quick_lock_profile();
+        let domains = block
+            .rule
+            .websites
+            .as_ref()
+            .map(|w| w.domains.clone())
+            .unwrap_or_default();
         self.selected_block_id = Some(block.id.clone());
-        self.ipc.send(IpcCommand::UpsertBlock(block));
+        self.ipc.send(IpcCommand::StartQuickLock {
+            duration_secs: self.quick_mins.max(1) * 60,
+            name: Some(block.name),
+            domains,
+            block_shorts: Some(self.quick_block_shorts),
+            block_home_feed: Some(self.quick_block_home),
+            block_pip: self.quick_block_pip,
+            unlock_method: Some(block.unlock_method),
+            block_taskmgr: Some(self.quick_block_taskmgr),
+        });
         self.active_view = NavView::Home;
+    }
+
+    pub(crate) fn save_quick_lock_as_profile(&mut self) {
+        let mut draft = self.build_quick_lock_profile();
+        let existing_ids: Vec<String> = self.blocks().iter().map(|b| b.id.clone()).collect();
+        draft.id = crate::blocks::slugify_block_id(&draft.name, &existing_ids);
+        draft.enabled = false;
+        self.selected_block_id = Some(draft.id.clone());
+        self.editor = Some(BlockEditorState::from_profile(draft, true, Utc::now()));
+        self.active_view = NavView::Blocks;
     }
 
     pub(crate) fn save_editor(&mut self, arm_lock: bool) {
@@ -796,6 +1094,105 @@ impl DeadboltApp {
     }
 }
 
+pub(crate) fn sync_editor_selection(
+    blocks: &[BlockProfile],
+    selected_block_id: &mut Option<String>,
+    editor: &mut Option<BlockEditorState>,
+    now: DateTime<Utc>,
+) {
+    if let Some(ed) = editor.as_mut() {
+        if ed.is_new {
+            // Preserve unsaved new block / template drafts across background status polls.
+            return;
+        }
+        if let Some(live) = blocks.iter().find(|b| b.id == ed.profile.id) {
+            let prev_baseline = ed.live_baseline.replace(live.clone());
+            ed.profile.enabled = live.enabled;
+
+            // Keep live runtime counters in sync without clobbering user edits.
+            if live.is_locked_at(now) {
+                match (&mut ed.profile.lock_type, &live.lock_type) {
+                    (
+                        LockType::Timer {
+                            remaining_monotonic_secs: ed_rem,
+                        },
+                        LockType::Timer {
+                            remaining_monotonic_secs: live_rem,
+                        },
+                    ) => {
+                        let base_rem = prev_baseline
+                            .as_ref()
+                            .and_then(|p| match p.lock_type {
+                                LockType::Timer {
+                                    remaining_monotonic_secs,
+                                } => Some(remaining_monotonic_secs),
+                                _ => None,
+                            })
+                            .unwrap_or(*ed_rem);
+                        if *ed_rem == base_rem {
+                            *ed_rem = *live_rem;
+                            let total_m = (*live_rem / 60).max(1);
+                            ed.timer_hours = total_m / 60;
+                            ed.timer_mins = total_m % 60;
+                        }
+                    }
+                    (
+                        LockType::Allowance {
+                            used_today_secs: ed_used,
+                            last_reset_day: ed_day,
+                            ..
+                        },
+                        LockType::Allowance {
+                            used_today_secs: live_used,
+                            last_reset_day: live_day,
+                            ..
+                        },
+                    ) => {
+                        *ed_used = *live_used;
+                        *ed_day = live_day.clone();
+                    }
+                    (
+                        LockType::Routine {
+                            remaining_cycles: ed_cycles,
+                            in_break: ed_brk,
+                            phase_remaining_secs: ed_rem,
+                            ..
+                        },
+                        LockType::Routine {
+                            remaining_cycles: live_cycles,
+                            in_break: live_brk,
+                            phase_remaining_secs: live_rem,
+                            ..
+                        },
+                    ) => {
+                        *ed_cycles = *live_cycles;
+                        *ed_brk = *live_brk;
+                        *ed_rem = *live_rem;
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        // Selected existing block was removed from service state; clear stale editor.
+        *editor = None;
+    }
+
+    if let Some(sel_id) = selected_block_id.as_deref() {
+        if let Some(b) = blocks.iter().find(|b| b.id == sel_id).cloned() {
+            *editor = Some(BlockEditorState::from_profile(b, false, now));
+            return;
+        }
+    }
+
+    if let Some(first) = blocks.first().cloned() {
+        *selected_block_id = Some(first.id.clone());
+        *editor = Some(BlockEditorState::from_profile(first, false, now));
+    } else {
+        *selected_block_id = None;
+    }
+}
+
 pub(crate) fn default_yt_rule() -> YoutubeRule {
     YoutubeRule {
         mode: BlockMode::Allowlist,
@@ -893,53 +1290,7 @@ pub(crate) fn unlock_method_badge(um: &UnlockMethod) -> (String, Color32) {
 }
 
 pub(crate) fn target_summary(rule: &BlockRule) -> String {
-    let mut parts = Vec::new();
-    if !rule.blocked_exes.is_empty() {
-        parts.push(format!(
-            "{} app{}",
-            rule.blocked_exes.len(),
-            if rule.blocked_exes.len() == 1 { "" } else { "s" }
-        ));
-    }
-    if !rule.blocked_window_titles.is_empty() {
-        parts.push(format!("{} window titles", rule.blocked_window_titles.len()));
-    }
-    if !rule.allowed_browsers.is_empty() {
-        parts.push(format!("{} allowed browsers", rule.allowed_browsers.len()));
-    }
-    if let Some(yt) = &rule.youtube {
-        let mut yt_flags = Vec::new();
-        if yt.block_shorts {
-            yt_flags.push("Shorts");
-        }
-        if yt.block_home_feed {
-            yt_flags.push("Home");
-        }
-        if yt.block_search {
-            yt_flags.push("Search");
-        }
-        if yt.block_embeds {
-            yt_flags.push("Embeds");
-        }
-        if yt.block_live {
-            yt_flags.push("Live");
-        }
-        if !yt_flags.is_empty() {
-            parts.push(yt_flags.join(" + "));
-        }
-        if !yt.channel_ids.is_empty() {
-            let label = match yt.mode {
-                BlockMode::Allowlist => "allowed channels",
-                BlockMode::Blocklist => "blocked channels",
-            };
-            parts.push(format!("{} {label}", yt.channel_ids.len()));
-        }
-    }
-    if parts.is_empty() {
-        "No targets configured".into()
-    } else {
-        parts.join(" · ")
-    }
+    format_target_summary(rule)
 }
 
 pub(crate) fn starter_template_no_shorts() -> BlockProfile {
@@ -963,6 +1314,8 @@ pub(crate) fn starter_template_no_shorts() -> BlockProfile {
                 block_embeds: false,
                 block_live: true,
             }),
+            websites: None,
+            block_pip: false,
         },
         lock_type: LockType::Timer {
             remaining_monotonic_secs: 4 * 3600,
@@ -1016,6 +1369,8 @@ pub(crate) fn starter_template_study(browsers: &[InstalledBrowser]) -> BlockProf
                 block_embeds: true,
                 block_live: true,
             }),
+            websites: None,
+            block_pip: false,
         },
         lock_type: LockType::Timer {
             remaining_monotonic_secs: 3600,
@@ -1046,6 +1401,8 @@ pub(crate) fn starter_template_allowance() -> BlockProfile {
                 block_embeds: true,
                 block_live: true,
             }),
+            websites: None,
+            block_pip: false,
         },
         lock_type: LockType::Allowance {
             daily_budget_secs: 30 * 60,
@@ -1056,7 +1413,7 @@ pub(crate) fn starter_template_allowance() -> BlockProfile {
     }
 }
 
-fn all_supported_browsers() -> Vec<InstalledBrowser> {
+pub(crate) fn all_supported_browsers() -> Vec<InstalledBrowser> {
     vec![
         InstalledBrowser {
             display_name: "Zen Browser".into(),
@@ -1110,6 +1467,7 @@ impl eframe::App for DeadboltApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_zoom_shortcuts(ctx);
         self.poll_events(ctx);
+        self.handle_tray_and_window(ctx);
 
         if self.unlock_modal.is_some()
             || self.update_installing
@@ -1149,10 +1507,11 @@ impl eframe::App for DeadboltApp {
 
                     ui.add_space(22.0);
 
-                    // 3 clear tabs: Home, Blocks, Browsers
+                    // 4 clear tabs: Home, Blocks, Activity, Browsers
                     for (view, label) in [
                         (NavView::Home, "Home"),
                         (NavView::Blocks, "Blocks"),
+                        (NavView::Activity, "Activity"),
                         (NavView::Browsers, "Browsers"),
                     ] {
                         let active = self.active_view == view;
@@ -1185,12 +1544,46 @@ impl eframe::App for DeadboltApp {
                         }
                         if resp.clicked() {
                             self.active_view = view;
+                            if view == NavView::Activity {
+                                self.ipc.send(IpcCommand::FetchActivityLog(150));
+                                self.refresh_diagnostics();
+                            } else if view == NavView::Browsers {
+                                self.refresh_diagnostics();
+                            }
                         }
                         ui.add_space(4.0);
                     }
 
-                    // Right side: status indicator, zoom control, and update check
+                    // Right side: status indicator, settings popover button, and update badge
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings_label = if self.settings_open {
+                            "Settings *"
+                        } else {
+                            "Settings"
+                        };
+                        if theme::secondary_small_button(ui, settings_label, true)
+                            .on_hover_text("App zoom, tray behavior, autostart, notifications, and updates")
+                            .clicked()
+                        {
+                            self.settings_open = !self.settings_open;
+                            if self.settings_open {
+                                self.refresh_diagnostics();
+                            }
+                        }
+
+                        ui.add_space(6.0);
+
+                        if let Some(rel) = self.available_update.clone() {
+                            if theme::vermilion_button(ui, &format!("Update v{}", rel.version))
+                                .on_hover_text("Click to review and install the new release")
+                                .clicked()
+                            {
+                                self.update_install_error = None;
+                                self.update_modal = Some(rel);
+                            }
+                            ui.add_space(6.0);
+                        }
+
                         let ver = self
                             .service_status
                             .as_ref()
@@ -1229,56 +1622,6 @@ impl eframe::App for DeadboltApp {
                             ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                         ui.painter()
                             .circle_filled(dot_rect.center(), 4.0, dot_col);
-
-                        ui.add_space(10.0);
-
-                        // Compact zoom selector (85%, 100%, 115%, 125%)
-                        let current_zoom_label = format_zoom_pct(self.prefs.zoom_factor);
-                        egui::ComboBox::from_id_salt("ui_zoom_combo")
-                            .width(64.0)
-                            .selected_text(RichText::new(&current_zoom_label).size(12.0))
-                            .show_ui(ui, |ui| {
-                                for &preset in &ZOOM_PRESETS {
-                                    let selected = (self.prefs.zoom_factor - preset).abs() < 0.01;
-                                    if ui
-                                        .selectable_label(selected, format_zoom_pct(preset))
-                                        .clicked()
-                                    {
-                                        self.set_zoom(ctx, preset);
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("UI zoom (Ctrl + / Ctrl - / Ctrl 0)");
-
-                        ui.add_space(6.0);
-
-                        // Check updates button (or open available update)
-                        if let Some(rel) = self.available_update.clone() {
-                            if theme::vermilion_button(ui, &format!("Update v{}", rel.version))
-                                .on_hover_text("Click to review and install the new release")
-                                .clicked()
-                            {
-                                self.update_install_error = None;
-                                self.update_modal = Some(rel);
-                            }
-                        } else {
-                            let label = if self.update_checking {
-                                "Checking..."
-                            } else {
-                                "Check updates"
-                            };
-                            if ui
-                                .add_enabled(
-                                    !self.update_checking,
-                                    egui::Button::new(RichText::new(label).size(12.0)),
-                                )
-                                .on_hover_text(format!("Current app version: v{CURRENT_VERSION}"))
-                                .clicked()
-                            {
-                                self.trigger_manual_update_check(ctx);
-                            }
-                        }
                     });
                 });
             });
@@ -1345,121 +1688,160 @@ impl eframe::App for DeadboltApp {
                     .show(ui, |ui| match self.active_view {
                         NavView::Home => self.render_home(ui),
                         NavView::Blocks => self.render_blocks_view(ui),
+                        NavView::Activity => self.render_activity_view(ui),
                         NavView::Browsers => self.render_browsers_view(ui),
                     });
             });
 
+        self.render_settings_window(ctx);
         self.render_unlock_modal(ctx);
         self.render_update_modal(ctx);
     }
 }
 
 impl DeadboltApp {
-    fn render_browsers_view(&mut self, ui: &mut egui::Ui) {
-        theme::section_header(
-            ui,
-            "BROWSER EXTENSIONS & HEARTBEATS",
-            "Allowed browsers must answer 3s HMAC challenges via blocker-nmh while a lock is active.",
-        );
-        ui.add_space(12.0);
-
-        let heartbeats: Vec<BrowserHeartbeatStatus> = self
-            .service_status
-            .as_ref()
-            .map(|s| s.browser_heartbeats.clone())
-            .unwrap_or_default();
-        let installed_set: BTreeSet<String> = self
-            .installed_browsers
-            .iter()
-            .map(|b| b.exe.to_ascii_lowercase())
-            .collect();
-
-        let browsers = all_supported_browsers();
-        let total_w = ui.available_width();
-        let cols_count = if total_w >= 840.0 {
-            3usize
-        } else if total_w >= 540.0 {
-            2usize
-        } else {
-            1usize
-        };
-
-        for chunk in browsers.chunks(cols_count) {
-            ui.columns(cols_count, |cols| {
-                for (i, browser) in chunk.iter().enumerate() {
-                    let matching: Vec<&BrowserHeartbeatStatus> = heartbeats
-                        .iter()
-                        .filter(|h| h.browser_exe.eq_ignore_ascii_case(&browser.exe))
-                        .collect();
-                    let verified = matching.iter().any(|h| h.verified);
-                    let is_installed = installed_set.contains(&browser.exe.to_ascii_lowercase());
-
-                    theme::panel_frame().show(&mut cols[i], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&browser.display_name)
-                                    .size(15.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if verified {
-                                        theme::status_tag(ui, "VERIFIED", ACCENT_SAGE);
-                                    } else {
-                                        theme::status_tag(ui, "MISSING", ACCENT_CRIMSON);
-                                    }
-                                },
-                            );
+    fn render_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        egui::Window::new("Deadbolt Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-18.0, 56.0))
+            .fixed_size(Vec2::new(340.0, 0.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
+                    .rounding(theme::PANEL_ROUNDING)
+                    .inner_margin(16.0),
+            )
+            .show(ctx, |ui| {
+                theme::section_label(ui, "INTERFACE");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("UI Zoom:").size(13.0).color(TEXT_SECONDARY));
+                    let current_zoom_label = format_zoom_pct(self.prefs.zoom_factor);
+                    egui::ComboBox::from_id_salt("settings_zoom_combo")
+                        .width(80.0)
+                        .selected_text(current_zoom_label)
+                        .show_ui(ui, |ui| {
+                            for &preset in &ZOOM_PRESETS {
+                                let selected = (self.prefs.zoom_factor - preset).abs() < 0.01;
+                                if ui
+                                    .selectable_label(selected, format_zoom_pct(preset))
+                                    .clicked()
+                                {
+                                    self.set_zoom(ctx, preset);
+                                }
+                            }
                         });
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {:?}{}",
-                                browser.exe,
-                                browser.engine,
-                                if is_installed { " · installed" } else { "" }
-                            ))
+                });
+
+                ui.add_space(8.0);
+                theme::hairline_divider(ui);
+                ui.add_space(8.0);
+                theme::section_label(ui, "TRAY & NOTIFICATIONS");
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.prefs.minimize_to_tray,
+                        "Minimize to system tray when closing window",
+                    )
+                    .changed()
+                {
+                    self.prefs.save();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.prefs.notify_phase_and_expiry,
+                        "Show tray notifications on lock expiry & Routine phase shifts",
+                    )
+                    .changed()
+                {
+                    self.prefs.save();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.prefs.sound_alerts,
+                        "Play chime on Routine Work/Break & expiry alerts",
+                    )
+                    .changed()
+                {
+                    self.prefs.save();
+                }
+
+                let mut autostart = self.diagnostics.autostart_enabled;
+                if ui
+                    .checkbox(&mut autostart, "Launch Deadbolt minimized at Windows login")
+                    .changed()
+                {
+                    if let Ok(exe) = std::env::current_exe() {
+                        match set_autostart_enabled(&WinRegistryStore, autostart, &exe) {
+                            Ok(()) => {
+                                self.diagnostics.autostart_enabled = autostart;
+                                self.toast = Some((
+                                    if autostart {
+                                        "Enabled Deadbolt launch at Windows login.".into()
+                                    } else {
+                                        "Disabled Deadbolt launch at Windows login.".into()
+                                    },
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                self.toast = Some((format!("Autostart update failed: {e}"), true));
+                            }
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                theme::hairline_divider(ui);
+                ui.add_space(8.0);
+                theme::section_label(ui, "SERVICES & UPDATES");
+                ui.add_space(4.0);
+                let svc_txt = match self.diagnostics.svc_state {
+                    SvcHealthState::Running => "Running",
+                    SvcHealthState::Stopped => "Stopped",
+                    SvcHealthState::StopPending => "Stopping",
+                    SvcHealthState::NotInstalledOrDenied => "Not installed / dev mode",
+                };
+                let wd_txt = match self.diagnostics.watchdog_state {
+                    SvcHealthState::Running => "Running",
+                    SvcHealthState::Stopped => "Stopped",
+                    SvcHealthState::StopPending => "Stopping",
+                    SvcHealthState::NotInstalledOrDenied => "Not installed / dev mode",
+                };
+                ui.label(
+                    RichText::new(format!("BlockerSvc: {svc_txt}  ·  Watchdog: {wd_txt}"))
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let lbl = if self.update_checking {
+                        "Checking..."
+                    } else {
+                        "Check for Updates"
+                    };
+                    if ui
+                        .add_enabled(!self.update_checking, egui::Button::new(lbl))
+                        .clicked()
+                    {
+                        self.trigger_manual_update_check(ctx);
+                    }
+                    ui.label(
+                        RichText::new(format!("v{CURRENT_VERSION}"))
                             .monospace()
                             .size(11.5)
-                            .color(TEXT_SECONDARY),
-                        );
-                        ui.add_space(8.0);
-                        if let Some(hb) = matching.first() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "pid {}   pong {}",
-                                    hb.root_pid,
-                                    hb.last_pong_age_secs
-                                        .map(|s| format!("{s}s ago"))
-                                        .unwrap_or_else(|| "pending".into())
-                                ))
-                                .monospace()
-                                .size(12.0)
-                                .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "ext {}",
-                                    hb.ext_id.as_deref().unwrap_or("-")
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("No active heartbeat session.")
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                    });
-                }
+                            .color(TEXT_MUTED),
+                    );
+                });
             });
-            ui.add_space(10.0);
-        }
+        self.settings_open = open;
     }
 
     fn render_update_modal(&mut self, ctx: &egui::Context) {
@@ -1573,6 +1955,13 @@ impl DeadboltApp {
                     }
                     if theme::secondary_button(ui, "Later").clicked() {
                         close_modal = true;
+                    }
+                    if !release.html_url.is_empty()
+                        && theme::secondary_button(ui, "View on GitHub").clicked()
+                    {
+                        if let Err(e) = updater::shell_open_target(&release.html_url, "open") {
+                            self.update_install_error = Some(e);
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_install = can_install_update(locked)
@@ -1919,7 +2308,53 @@ mod tests {
                 block_embeds: true,
                 block_live: false,
             }),
+            websites: Some(WebsiteRule {
+                mode: BlockMode::Blocklist,
+                domains: vec!["reddit.com".into()],
+            }),
+            block_pip: true,
         }
+    }
+
+    #[test]
+    fn sync_editor_selection_preserves_new_draft_across_status_polls() {
+        let now = Utc::now();
+        let existing = starter_template_no_shorts();
+        let blocks = vec![existing.clone()];
+
+        let mut selected_block_id = None;
+        let mut editor = None;
+
+        // First status poll selects the first existing block when nothing is open.
+        sync_editor_selection(&blocks, &mut selected_block_id, &mut editor, now);
+        assert_eq!(selected_block_id.as_deref(), Some(existing.id.as_str()));
+        assert_eq!(
+            editor.as_ref().map(|e| e.profile.id.as_str()),
+            Some(existing.id.as_str())
+        );
+
+        // User clicks "+ New Block": sets is_new = true with a draft ID not in `blocks`.
+        let mut draft = starter_template_allowance();
+        draft.id = "custom-focus-block".into();
+        selected_block_id = Some(draft.id.clone());
+        editor = Some(BlockEditorState::from_profile(draft.clone(), true, now));
+
+        // Multiple background status polls must NOT clobber the draft or selection.
+        for _ in 0..5 {
+            sync_editor_selection(&blocks, &mut selected_block_id, &mut editor, now);
+            assert_eq!(selected_block_id.as_deref(), Some("custom-focus-block"));
+            assert!(editor.as_ref().is_some_and(|e| e.is_new));
+            assert_eq!(
+                editor.as_ref().map(|e| e.profile.id.as_str()),
+                Some("custom-focus-block")
+            );
+        }
+
+        // If an existing selected block is deleted, fallback selects remaining or clears.
+        editor = Some(BlockEditorState::from_profile(existing.clone(), false, now));
+        sync_editor_selection(&[], &mut selected_block_id, &mut editor, now);
+        assert!(editor.is_none());
+        assert!(selected_block_id.is_none());
     }
 
     #[test]
@@ -2035,5 +2470,18 @@ mod tests {
         assert!(!UiImmutabilityGuards::can_add_yt_channel(true, Some(&rule)));
         assert!(!UiImmutabilityGuards::can_toggle_yt_flag(true, true, false));
         assert!(UiImmutabilityGuards::can_toggle_yt_flag(true, false, true));
+
+        assert!(!UiImmutabilityGuards::can_toggle_block_pip(true, true, false));
+        assert!(UiImmutabilityGuards::can_toggle_block_pip(true, false, true));
+        assert!(!UiImmutabilityGuards::can_disable_websites(true, Some(&rule)));
+        assert!(!UiImmutabilityGuards::can_remove_website_domain(
+            true,
+            Some(&rule),
+            "reddit.com"
+        ));
+        assert!(UiImmutabilityGuards::can_add_website_domain(
+            true,
+            Some(&rule)
+        ));
     }
 }

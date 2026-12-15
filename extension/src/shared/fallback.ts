@@ -20,12 +20,14 @@ export class FailClosedGuard {
   private timerHandle: unknown = null;
   private blocked = false;
   private readonly timerHost: TimerHost;
+  private readonly isHidden: () => boolean;
   private readonly onBlock: (reason: string) => void;
   private readonly onAllow: () => void;
   private readonly onPending: () => void;
 
   constructor(opts: {
     timerHost?: TimerHost;
+    isHidden?: () => boolean;
     onBlock: (reason: string) => void;
     onAllow: () => void;
     onPending: () => void;
@@ -34,6 +36,9 @@ export class FailClosedGuard {
       setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms),
       clearTimeout: (h) => globalThis.clearTimeout(h as ReturnType<typeof setTimeout>),
     };
+    this.isHidden =
+      opts.isHidden ??
+      (() => typeof document !== "undefined" && document.visibilityState === "hidden");
     this.onBlock = opts.onBlock;
     this.onAllow = opts.onAllow;
     this.onPending = opts.onPending;
@@ -76,6 +81,11 @@ export class FailClosedGuard {
 
     // Pending canonical UC... resolution
     this.onPending();
+    if (this.isHidden()) {
+      // Defer/pause the 2s fail-closed timer while the tab is hidden (e.g. MMB background tab)
+      this.clearTimer();
+      return;
+    }
     if (this.timerHandle === null && !this.blocked) {
       const classified = classifyYoutubeUrl(ctx.url);
       if (

@@ -221,4 +221,59 @@ impl UiImmutabilityGuards {
         }
         !(was_enabled && !next_val)
     }
+
+    pub fn can_toggle_block_pip(locked: bool, was_enabled: bool, next_val: bool) -> bool {
+        if !locked {
+            return true;
+        }
+        !(was_enabled && !next_val)
+    }
+
+    pub fn can_disable_websites(locked: bool, active: Option<&BlockRule>) -> bool {
+        !locked || active.and_then(|r| r.websites.as_ref()).is_none()
+    }
+
+    pub fn can_change_website_mode(
+        locked: bool,
+        active: Option<&BlockRule>,
+        target_mode: BlockMode,
+    ) -> bool {
+        if !locked {
+            return true;
+        }
+        let Some(web) = active.and_then(|r| r.websites.as_ref()) else {
+            return true;
+        };
+        !(web.mode == BlockMode::Allowlist && target_mode == BlockMode::Blocklist)
+    }
+
+    pub fn can_add_website_domain(locked: bool, active: Option<&BlockRule>) -> bool {
+        if !locked {
+            return true;
+        }
+        match active.and_then(|r| r.websites.as_ref()) {
+            Some(web) => web.mode == BlockMode::Blocklist,
+            None => true,
+        }
+    }
+
+    pub fn can_remove_website_domain(
+        locked: bool,
+        active: Option<&BlockRule>,
+        domain: &str,
+    ) -> bool {
+        if !locked {
+            return true;
+        }
+        let Some(web) = active.and_then(|r| r.websites.as_ref()) else {
+            return true;
+        };
+        if web.mode == BlockMode::Allowlist {
+            true
+        } else {
+            !web.domains
+                .iter()
+                .any(|d| d.trim().eq_ignore_ascii_case(domain.trim()))
+        }
+    }
 }

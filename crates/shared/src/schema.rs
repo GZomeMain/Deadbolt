@@ -104,6 +104,73 @@ pub struct YoutubeRule {
     pub block_live: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebsiteRule {
+    pub mode: BlockMode,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+/// Normalizes a user-entered website domain or URL into a bare lowercase hostname
+/// (e.g. `https://www.reddit.com/r/rust` -> `reddit.com`).
+pub fn normalize_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest.to_string();
+    }
+    if let Some((host_port, _)) = s.split_once('/') {
+        s = host_port.to_string();
+    }
+    if let Some((host_only, _)) = s.split_once('?') {
+        s = host_only.to_string();
+    }
+    if let Some((host_only, _)) = s.split_once('#') {
+        s = host_only.to_string();
+    }
+    if let Some((host_only, _)) = s.split_once(':') {
+        s = host_only.to_string();
+    }
+    while let Some(stripped) = s.strip_prefix("*.") {
+        s = stripped.to_string();
+    }
+    if let Some(stripped) = s.strip_prefix("www.") {
+        s = stripped.to_string();
+    }
+    let clean = s.trim_matches('.');
+    if clean.is_empty()
+        || (!clean.contains('.') && clean != "localhost")
+        || clean
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+/// Returns `true` if `host` matches `domain` exactly or as a subdomain (`sub.domain`).
+pub fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let d = domain.trim().trim_matches('.').to_ascii_lowercase();
+    if h.is_empty() || d.is_empty() {
+        return false;
+    }
+    h == d || h.ends_with(&format!(".{d}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BlockRule {
     #[serde(default)]
@@ -118,14 +185,21 @@ pub struct BlockRule {
     pub exempt_renderer_exes: Vec<ExemptRenderer>,
     #[serde(default)]
     pub youtube: Option<YoutubeRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websites: Option<WebsiteRule>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub block_pip: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScheduleWindow {
     #[serde(default)]
     pub days: Vec<Weekday>,
     pub start_hhmm: String,
     pub end_hhmm: String,
+    /// Offset from UTC in minutes (e.g. `+330` for UTC+05:30). `0` = UTC (legacy default).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub utc_offset_mins: i32,
 }
 
 fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
@@ -133,7 +207,8 @@ fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
 }
 
 impl ScheduleWindow {
-    /// Evaluates whether `now_utc` falls inside this scheduled time window.
+    /// Evaluates whether `now_utc` falls inside this scheduled time window
+    /// (shifted by `utc_offset_mins` when evaluating local-time windows).
     /// Supports both same-day windows (`09:00`..`17:00`) and overnight windows (`22:00`..`06:00`).
     pub fn matches(&self, now_utc: DateTime<Utc>) -> bool {
         let Some(start) = parse_hhmm(&self.start_hhmm) else {
@@ -142,10 +217,11 @@ impl ScheduleWindow {
         let Some(end) = parse_hhmm(&self.end_hhmm) else {
             return false;
         };
+        let local_dt = now_utc + chrono::Duration::minutes(self.utc_offset_mins as i64);
         let now_time =
-            NaiveTime::from_hms_opt(now_utc.hour(), now_utc.minute(), now_utc.second())
+            NaiveTime::from_hms_opt(local_dt.hour(), local_dt.minute(), local_dt.second())
                 .unwrap_or(NaiveTime::MIN);
-        let today = now_utc.weekday();
+        let today = local_dt.weekday();
 
         if start == end {
             return self.days.is_empty() || self.days.contains(&today);
@@ -163,6 +239,75 @@ impl ScheduleWindow {
                 (self.days.is_empty() || self.days.contains(&yesterday)) && now_time < end;
             matches_today || matches_yesterday
         }
+    }
+}
+
+/// Formats a concise human-readable summary of the targets configured in a `BlockRule`.
+pub fn format_target_summary(rule: &BlockRule) -> String {
+    let mut parts = Vec::new();
+    if !rule.blocked_exes.is_empty() {
+        parts.push(format!(
+            "{} app{}",
+            rule.blocked_exes.len(),
+            if rule.blocked_exes.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !rule.blocked_window_titles.is_empty() {
+        parts.push(format!(
+            "{} window title{}",
+            rule.blocked_window_titles.len(),
+            if rule.blocked_window_titles.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !rule.allowed_browsers.is_empty() {
+        parts.push(format!(
+            "{} allowed browser{}",
+            rule.allowed_browsers.len(),
+            if rule.allowed_browsers.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(web) = &rule.websites {
+        let label = match web.mode {
+            BlockMode::Allowlist => "allowed sites",
+            BlockMode::Blocklist => "blocked sites",
+        };
+        parts.push(format!("{} {label}", web.domains.len()));
+    }
+    if rule.block_pip {
+        parts.push("No PiP".into());
+    }
+    if let Some(yt) = &rule.youtube {
+        let mut yt_flags = Vec::new();
+        if yt.block_shorts {
+            yt_flags.push("Shorts");
+        }
+        if yt.block_home_feed {
+            yt_flags.push("Home");
+        }
+        if yt.block_search {
+            yt_flags.push("Search");
+        }
+        if yt.block_embeds {
+            yt_flags.push("Embeds");
+        }
+        if yt.block_live {
+            yt_flags.push("Live");
+        }
+        if !yt_flags.is_empty() {
+            parts.push(yt_flags.join(" + "));
+        }
+        if !yt.channel_ids.is_empty() {
+            let label = match yt.mode {
+                BlockMode::Allowlist => "allowed channels",
+                BlockMode::Blocklist => "blocked channels",
+            };
+            parts.push(format!("{} {label}", yt.channel_ids.len()));
+        }
+    }
+    if parts.is_empty() {
+        "No targets configured".into()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -332,6 +477,10 @@ pub struct EffectiveRule {
     pub exempt_renderer_exes: Vec<ExemptRenderer>,
     #[serde(default)]
     pub youtube: Option<YoutubeRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websites: Option<WebsiteRule>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub block_pip: bool,
     #[serde(default)]
     pub remaining_monotonic_secs: u64,
     #[serde(default)]
@@ -346,6 +495,8 @@ impl EffectiveRule {
     pub fn has_browser_or_youtube_block(&self) -> bool {
         self.locked
             && (self.youtube.is_some()
+                || self.websites.is_some()
+                || self.block_pip
                 || !self.allowed_browsers.is_empty()
                 || self.restricts_browsers)
     }
@@ -362,6 +513,8 @@ impl EffectiveRule {
             allowed_browsers: rule.allowed_browsers.clone(),
             exempt_renderer_exes: rule.exempt_renderer_exes.clone(),
             youtube: rule.youtube.clone(),
+            websites: rule.websites.clone(),
+            block_pip: rule.block_pip,
             remaining_monotonic_secs: remaining_secs,
             locked_until_utc: None,
         }
@@ -552,6 +705,82 @@ impl EffectiveRule {
             }
         };
 
+        // Websites union: intersect allowlists minus blocklist domains, or union blocklists
+        let web_rules: Vec<&WebsiteRule> = active
+            .iter()
+            .filter_map(|b| b.rule.websites.as_ref())
+            .collect();
+
+        let websites = if web_rules.is_empty() {
+            None
+        } else {
+            let allow_rules: Vec<&&WebsiteRule> = web_rules
+                .iter()
+                .filter(|w| w.mode == BlockMode::Allowlist)
+                .collect();
+            let block_rules: Vec<&&WebsiteRule> = web_rules
+                .iter()
+                .filter(|w| w.mode == BlockMode::Blocklist)
+                .collect();
+
+            let mut blocked_domains = BTreeSet::new();
+            for br in block_rules {
+                for d in &br.domains {
+                    let norm = normalize_domain(d).unwrap_or_else(|| d.trim().to_ascii_lowercase());
+                    if !norm.is_empty() {
+                        blocked_domains.insert(norm);
+                    }
+                }
+            }
+
+            if !allow_rules.is_empty() {
+                let mut allowed_domains: BTreeSet<String> = allow_rules[0]
+                    .domains
+                    .iter()
+                    .filter_map(|d| normalize_domain(d).or_else(|| {
+                        let t = d.trim().to_ascii_lowercase();
+                        (!t.is_empty()).then_some(t)
+                    }))
+                    .collect();
+
+                for ar in &allow_rules[1..] {
+                    let next_domains: BTreeSet<String> = ar
+                        .domains
+                        .iter()
+                        .filter_map(|d| normalize_domain(d).or_else(|| {
+                            let t = d.trim().to_ascii_lowercase();
+                            (!t.is_empty()).then_some(t)
+                        }))
+                        .collect();
+                    let mut intersected = BTreeSet::new();
+                    for prev_d in &allowed_domains {
+                        if next_domains.iter().any(|nd| host_matches_domain(prev_d, nd)) {
+                            intersected.insert(prev_d.clone());
+                        }
+                    }
+                    for next_d in &next_domains {
+                        if allowed_domains.iter().any(|pd| host_matches_domain(next_d, pd)) {
+                            intersected.insert(next_d.clone());
+                        }
+                    }
+                    allowed_domains = intersected;
+                }
+
+                allowed_domains.retain(|d| !blocked_domains.iter().any(|bd| host_matches_domain(d, bd)));
+                Some(WebsiteRule {
+                    mode: BlockMode::Allowlist,
+                    domains: allowed_domains.into_iter().collect(),
+                })
+            } else {
+                Some(WebsiteRule {
+                    mode: BlockMode::Blocklist,
+                    domains: blocked_domains.into_iter().collect(),
+                })
+            }
+        };
+
+        let block_pip = active.iter().any(|b| b.rule.block_pip);
+
         let remaining_monotonic_secs = if fail_closed_tamper {
             365 * 24 * 3600
         } else {
@@ -585,6 +814,8 @@ impl EffectiveRule {
             allowed_browsers,
             exempt_renderer_exes,
             youtube,
+            websites,
+            block_pip,
             remaining_monotonic_secs,
             locked_until_utc,
         }
@@ -706,6 +937,16 @@ pub enum TransitionError {
     AddedYoutubeAllowlistEntry(String),
     #[error("cannot remove blocked youtube channel '{0}' in blocklist mode while lock is active")]
     RemovedYoutubeBlocklistEntry(String),
+    #[error("cannot disable website blocking while lock is active")]
+    RemovedWebsiteRule,
+    #[error("cannot relax website mode from allowlist to blocklist while lock is active")]
+    RelaxedWebsiteMode,
+    #[error("cannot add allowed website '{0}' in allowlist mode while lock is active")]
+    AddedWebsiteAllowlistEntry(String),
+    #[error("cannot remove blocked website '{0}' in blocklist mode while lock is active")]
+    RemovedWebsiteBlocklistEntry(String),
+    #[error("cannot disable picture-in-picture blocking while lock is active")]
+    RelaxedBlockPip,
     #[error("cannot delete, pause, or disable an active lock")]
     AttemptedDeleteOrDisable,
 }
@@ -954,6 +1195,37 @@ pub fn validate_block_rule_transition(
         _ => {}
     }
 
+    if curr.block_pip && !incoming.block_pip {
+        return Err(TransitionError::RelaxedBlockPip);
+    }
+
+    match (&curr.websites, &incoming.websites) {
+        (Some(_), None) => return Err(TransitionError::RemovedWebsiteRule),
+        (Some(old_w), Some(new_w)) => {
+            if old_w.mode == BlockMode::Allowlist && new_w.mode == BlockMode::Blocklist {
+                return Err(TransitionError::RelaxedWebsiteMode);
+            }
+            if old_w.mode == BlockMode::Allowlist {
+                let old_domains = lower_set(old_w.domains.iter().map(String::as_str));
+                for d in &new_w.domains {
+                    let norm = d.trim().to_ascii_lowercase();
+                    if !old_domains.contains(&norm) {
+                        return Err(TransitionError::AddedWebsiteAllowlistEntry(d.clone()));
+                    }
+                }
+            } else {
+                let new_domains = lower_set(new_w.domains.iter().map(String::as_str));
+                for d in &old_w.domains {
+                    let norm = d.trim().to_ascii_lowercase();
+                    if !new_domains.contains(&norm) {
+                        return Err(TransitionError::RemovedWebsiteBlocklistEntry(d.clone()));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     Ok(())
 }
 
@@ -1091,6 +1363,8 @@ impl<P: DataProtector> StateStore<P> {
                                 block_embeds: yt.block_embeds,
                                 block_live: false,
                             }),
+                            websites: None,
+                            block_pip: false,
                         },
                         lock_type: LockType::Timer {
                             remaining_monotonic_secs: r.remaining_monotonic_secs,
@@ -1208,6 +1482,8 @@ mod tests {
                     block_embeds: true,
                     block_live: false,
                 }),
+                websites: None,
+                block_pip: false,
             },
             lock_type: LockType::Timer {
                 remaining_monotonic_secs: 7200,
@@ -1312,6 +1588,8 @@ mod tests {
                     block_embeds: false,
                     block_live: true,
                 }),
+                websites: None,
+                block_pip: false,
             },
             lock_type: LockType::Timer {
                 remaining_monotonic_secs: 3600,
@@ -1359,6 +1637,7 @@ mod tests {
             days: vec![Weekday::Mon, Weekday::Wed],
             start_hhmm: "09:00".into(),
             end_hhmm: "17:00".into(),
+            utc_offset_mins: 0,
         };
         // 2026-12-07 is a Monday
         let mon_10am = Utc.with_ymd_and_hms(2026, 12, 7, 10, 0, 0).unwrap();
@@ -1368,10 +1647,23 @@ mod tests {
         assert!(!win.matches(mon_18pm));
         assert!(!win.matches(tue_10am));
 
+        // Local timezone offset (+05:30 = +330m): 03:30 UTC is 09:00 local
+        let ist_win = ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "09:00".into(),
+            end_hhmm: "17:00".into(),
+            utc_offset_mins: 330,
+        };
+        let mon_0330_utc = Utc.with_ymd_and_hms(2026, 12, 7, 3, 30, 0).unwrap();
+        let mon_0329_utc = Utc.with_ymd_and_hms(2026, 12, 7, 3, 29, 0).unwrap();
+        assert!(ist_win.matches(mon_0330_utc));
+        assert!(!ist_win.matches(mon_0329_utc));
+
         let overnight = ScheduleWindow {
             days: vec![Weekday::Mon],
             start_hhmm: "22:00".into(),
             end_hhmm: "06:00".into(),
+            utc_offset_mins: 0,
         };
         let mon_23pm = Utc.with_ymd_and_hms(2026, 12, 7, 23, 0, 0).unwrap();
         let tue_05am = Utc.with_ymd_and_hms(2026, 12, 8, 5, 0, 0).unwrap();
@@ -1459,6 +1751,101 @@ mod tests {
                 assert!(migrated.blocks[0].is_locked_at(Utc::now()));
             }
             other => panic!("expected migrated v1 state, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn website_rules_and_pip_immutability_and_union() {
+        assert_eq!(
+            normalize_domain("https://www.Reddit.com/r/rust?sort=top"),
+            Some("reddit.com".to_string())
+        );
+        assert_eq!(normalize_domain("*.x.com:443"), Some("x.com".to_string()));
+        assert_eq!(normalize_domain("not a domain"), None);
+        assert!(host_matches_domain("old.reddit.com", "reddit.com"));
+        assert!(host_matches_domain("reddit.com", "reddit.com"));
+        assert!(!host_matches_domain("notreddit.com", "reddit.com"));
+
+        let now = Utc::now();
+        let mut base = sample_block();
+        base.rule.block_pip = true;
+        base.rule.websites = Some(WebsiteRule {
+            mode: BlockMode::Blocklist,
+            domains: vec!["reddit.com".into()],
+        });
+
+        let mut no_pip = base.clone();
+        no_pip.rule.block_pip = false;
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &no_pip, now),
+            Err(TransitionError::RelaxedBlockPip)
+        ));
+
+        let mut removed_web = base.clone();
+        removed_web.rule.websites = None;
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &removed_web, now),
+            Err(TransitionError::RemovedWebsiteRule)
+        ));
+
+        let mut removed_domain = base.clone();
+        removed_domain.rule.websites.as_mut().unwrap().domains.clear();
+        assert!(matches!(
+            validate_rule_transition(Some(&base), &removed_domain, now),
+            Err(TransitionError::RemovedWebsiteBlocklistEntry(_))
+        ));
+
+        let mut added_domain = base.clone();
+        added_domain
+            .rule
+            .websites
+            .as_mut()
+            .unwrap()
+            .domains
+            .push("x.com".into());
+        assert!(validate_rule_transition(Some(&base), &added_domain, now).is_ok());
+
+        // Union across allowlist + blocklist websites and block_pip
+        let mut allow_block = sample_block();
+        allow_block.id = "allow-sites".into();
+        allow_block.rule.block_pip = false;
+        allow_block.rule.websites = Some(WebsiteRule {
+            mode: BlockMode::Allowlist,
+            domains: vec!["wikipedia.org".into(), "reddit.com".into()],
+        });
+        let eff = EffectiveRule::compute_union(&[base, allow_block], now, false);
+        assert!(eff.block_pip);
+        assert!(eff.has_browser_or_youtube_block());
+        let web = eff.websites.expect("effective websites");
+        assert_eq!(web.mode, BlockMode::Allowlist);
+        assert_eq!(web.domains, vec!["wikipedia.org"]);
+    }
+
+    #[test]
+    fn state_store_loads_pre_update_v2_json_without_tamper_false_positive() {
+        let dir = std::env::temp_dir().join(format!("deadbolt_v2_compat_{}", rand::random::<u64>()));
+        let store = StateStore::new(dir.join("state.json"), dir.join("state.key.dpapi"), MockProtector);
+        let key = store.load_or_create_key().unwrap();
+
+        // Canonical compact v2 PersistedState JSON serialized before `websites` / `block_pip` existed
+        let legacy_v2_state_json = r#"{"rules_version":3,"blocks":[{"id":"study","name":"Study","enabled":true,"rule":{"mode":"blocklist","blocked_exes":["taskmgr.exe"],"blocked_window_titles":[],"allowed_browsers":[],"exempt_renderer_exes":[],"youtube":null},"lock_type":{"type":"timer","remaining_monotonic_secs":1800},"unlock_method":{"type":"unbreakable"}}],"last_checkpoint_utc":"2026-12-08T10:00:00Z","last_checkpoint_monotonic_ms":5000,"last_sntp_verified_utc":null,"wall_clock_tampered":false,"fail_closed_tamper":false}"#;
+        let hmac_hex = compute_state_hmac(&key, legacy_v2_state_json.as_bytes());
+        let env_json = format!(
+            "{{\n  \"version\": 2,\n  \"state\": {legacy_v2_state_json},\n  \"hmac_hex\": \"{hmac_hex}\"\n}}"
+        );
+        fs::write(dir.join("state.json"), env_json).unwrap();
+
+        match store.load() {
+            StateLoadOutcome::Loaded(loaded) => {
+                assert_eq!(loaded.rules_version, 3);
+                assert_eq!(loaded.blocks.len(), 1);
+                assert_eq!(loaded.blocks[0].id, "study");
+                assert!(!loaded.blocks[0].rule.block_pip);
+                assert!(loaded.blocks[0].rule.websites.is_none());
+            }
+            other => panic!("expected pre-update v2 state.json to load cleanly, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);

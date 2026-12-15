@@ -448,7 +448,13 @@ api.runtime.onMessage.addListener((raw: unknown, _sender, sendResponse) => {
     return false;
   }
 
-  if (req.type === "popup_start_block" || req.type === "popup_start_quick_lock") {
+  if (
+    req.type === "popup_start_block" ||
+    req.type === "popup_start_quick_lock" ||
+    req.type === "popup_extend_block" ||
+    req.type === "popup_block_site" ||
+    req.type === "popup_open_ui"
+  ) {
     nextRequestSeq += 1;
     const requestId = `cmd_${Date.now()}_${nextRequestSeq}`;
     const cmd = buildNmhClientCommand(req, requestId);

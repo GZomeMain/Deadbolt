@@ -4,17 +4,33 @@ use std::time::Duration;
 use eframe::egui;
 use shared::pipe::WinPipeStream;
 use shared::protocol::{
-    read_frame, write_frame, AdminRequest, AdminResponse, ServiceStatus, UnlockChallengeInfo,
+    read_frame, write_frame, ActivityLogEntry, AdminRequest, AdminResponse, ServiceStatus,
+    UnlockChallengeInfo,
 };
-use shared::schema::BlockProfile;
+use shared::schema::{BlockProfile, UnlockMethod};
 use shared::PIPE_ADMIN;
 
 #[derive(Debug)]
 pub enum IpcCommand {
     Refresh,
+    FetchActivityLog(usize),
+    StartBlock {
+        block_id: String,
+        duration_secs: Option<u64>,
+    },
     UpsertBlock(BlockProfile),
     DeleteBlock(String),
     ExtendBlock { block_id: String, add_seconds: u64 },
+    StartQuickLock {
+        duration_secs: u64,
+        name: Option<String>,
+        domains: Vec<String>,
+        block_shorts: Option<bool>,
+        block_home_feed: Option<bool>,
+        block_pip: bool,
+        unlock_method: Option<UnlockMethod>,
+        block_taskmgr: Option<bool>,
+    },
     RequestUnlockChallenge(String),
     SubmitUnlockChallenge { block_id: String, response: String },
 }
@@ -22,6 +38,7 @@ pub enum IpcCommand {
 #[derive(Debug)]
 pub enum IpcEvent {
     Status(Result<ServiceStatus, String>),
+    ActivityLog(Result<Vec<ActivityLogEntry>, String>),
     CommandResult(Result<(String, ServiceStatus), String>),
     UnlockChallenge {
         block_id: String,
@@ -53,6 +70,16 @@ impl AdminIpcClient {
                                 last_poll = std::time::Instant::now();
                                 IpcEvent::Status(query_status())
                             }
+                            IpcCommand::FetchActivityLog(limit) => {
+                                IpcEvent::ActivityLog(fetch_activity_log(limit))
+                            }
+                            IpcCommand::StartBlock {
+                                block_id,
+                                duration_secs,
+                            } => IpcEvent::CommandResult(send_action(AdminRequest::StartBlock {
+                                block_id,
+                                duration_secs,
+                            })),
                             IpcCommand::UpsertBlock(block) => {
                                 IpcEvent::CommandResult(send_action(AdminRequest::UpsertBlock {
                                     block,
@@ -69,6 +96,26 @@ impl AdminIpcClient {
                             } => IpcEvent::CommandResult(send_action(AdminRequest::ExtendBlock {
                                 block_id,
                                 add_seconds,
+                            })),
+                            IpcCommand::StartQuickLock {
+                                duration_secs,
+                                name,
+                                domains,
+                                block_shorts,
+                                block_home_feed,
+                                block_pip,
+                                unlock_method,
+                                block_taskmgr,
+                            } => IpcEvent::CommandResult(send_action(AdminRequest::StartQuickLock {
+                                duration_secs,
+                                name,
+                                domains,
+                                block_shorts,
+                                block_home_feed,
+                                block_pip,
+                                unlock_method,
+                                block_taskmgr,
+                                allow_zero_extend_when_locked: false,
                             })),
                             IpcCommand::RequestUnlockChallenge(block_id) => {
                                 let res = request_unlock_challenge(&block_id);
@@ -133,8 +180,18 @@ fn send_raw(req: &AdminRequest) -> Result<AdminResponse, String> {
 fn query_status() -> Result<ServiceStatus, String> {
     match send_raw(&AdminRequest::GetStatus)? {
         AdminResponse::Status { status } | AdminResponse::Ok { status, .. } => Ok(status),
-        AdminResponse::UnlockChallenge { .. } => Err("unexpected unlock challenge".to_string()),
+        AdminResponse::UnlockChallenge { .. } | AdminResponse::ActivityLog { .. } => {
+            Err("unexpected response".to_string())
+        }
         AdminResponse::Error { message } => Err(message),
+    }
+}
+
+fn fetch_activity_log(limit: usize) -> Result<Vec<ActivityLogEntry>, String> {
+    match send_raw(&AdminRequest::GetActivityLog { limit })? {
+        AdminResponse::ActivityLog { entries } => Ok(entries),
+        AdminResponse::Error { message } => Err(message),
+        _ => Err("unexpected response to activity log request".to_string()),
     }
 }
 
@@ -152,7 +209,9 @@ fn send_action(req: AdminRequest) -> Result<(String, ServiceStatus), String> {
     match send_raw(&req)? {
         AdminResponse::Ok { message, status } => Ok((message, status)),
         AdminResponse::Status { status } => Ok(("ok".to_string(), status)),
-        AdminResponse::UnlockChallenge { .. } => Err("unexpected unlock challenge".to_string()),
+        AdminResponse::UnlockChallenge { .. } | AdminResponse::ActivityLog { .. } => {
+            Err("unexpected response".to_string())
+        }
         AdminResponse::Error { message } => Err(message),
     }
 }

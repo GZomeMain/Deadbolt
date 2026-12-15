@@ -86,6 +86,61 @@ test("buildNmhClientCommand maps start/quick-lock and enforces security invarian
     { type: "start_quick_lock", duration_secs: 900, request_id: "req-3" }
   );
 
+  assert.deepEqual(
+    buildNmhClientCommand(
+      {
+        type: "popup_start_quick_lock",
+        duration_secs: 900,
+        domains: ["https://www.Reddit.com/r/rust"],
+        block_shorts: true,
+        block_home_feed: false,
+        block_pip: true,
+      },
+      "req-3b"
+    ),
+    {
+      type: "start_quick_lock",
+      duration_secs: 900,
+      domains: ["reddit.com"],
+      block_shorts: true,
+      block_home_feed: false,
+      block_pip: true,
+      request_id: "req-3b",
+    }
+  );
+
+  assert.deepEqual(
+    buildNmhClientCommand(
+      { type: "popup_start_block", block_id: "focus-1", duration_secs: 172800 },
+      "req-2b"
+    ),
+    { type: "start_block", block_id: "focus-1", duration_secs: 172800, request_id: "req-2b" }
+  );
+
+  assert.deepEqual(
+    buildNmhClientCommand(
+      { type: "popup_extend_block", block_id: "quick-lock", add_seconds: 900 },
+      "req-4"
+    ),
+    { type: "extend_block", block_id: "quick-lock", add_seconds: 900, request_id: "req-4" }
+  );
+
+  assert.deepEqual(
+    buildNmhClientCommand(
+      { type: "popup_block_site", domain: "https://x.com/home", duration_secs: 0 },
+      "req-5"
+    ),
+    { type: "block_site", domain: "x.com", duration_secs: 0, request_id: "req-5" }
+  );
+
+  assert.deepEqual(buildNmhClientCommand({ type: "popup_open_ui" }, "req-6"), {
+    type: "open_ui",
+    request_id: "req-6",
+  });
+
+  assert.equal(buildNmhClientCommand({ type: "popup_extend_block", block_id: "x", add_seconds: 0 }, "r"), null);
+  assert.equal(buildNmhClientCommand({ type: "popup_block_site", domain: "not a domain" }, "r"), null);
+
   assert.equal(buildNmhClientCommand({ type: "popup_start_block", block_id: "   " }, "r"), null);
   assert.equal(
     buildNmhClientCommand({ type: "popup_start_quick_lock", duration_secs: 0 }, "r"),
@@ -110,14 +165,19 @@ test("buildNmhClientCommand maps start/quick-lock and enforces security invarian
   }
 });
 
-test("popup.html & popup.css use Deadbolt warm carbon/vermilion palette and expose no unlock controls", () => {
+test("popup.html, popup.css & blocked.css use Deadbolt warm carbon/vermilion palette and expose no unlock controls", () => {
   const html = fs.readFileSync(path.join(srcDir, "popup.html"), "utf8");
   const css = fs.readFileSync(path.join(srcDir, "popup.css"), "utf8");
+  const blockedHtml = fs.readFileSync(path.join(srcDir, "blocked.html"), "utf8");
+  const blockedCss = fs.readFileSync(path.join(srcDir, "blocked.css"), "utf8");
   assert.match(css, /#141412/i);
   assert.match(css, /#e85d2a/i);
+  assert.match(blockedCss, /#0c0c0b/i);
+  assert.match(blockedCss, /#e85d2a/i);
   assert.match(html, /popup\.css/);
   assert.match(html, /popup\.js/);
   assert.doesNotMatch(html, /\b(unlock|pause|disable|delete)\b/i);
+  assert.doesNotMatch(blockedHtml, /\b(unlock|pause|disable|delete)\b/i);
 });
 
 test("background.js forwards start_block and start_quick_lock over NMH and broadcasts refreshed sync state", async () => {

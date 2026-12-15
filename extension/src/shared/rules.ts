@@ -38,6 +38,7 @@ export function isRuleLocked(rule: EffectiveRule | null | undefined): boolean {
 
 export type BlockProfileLockType = "timer" | "schedule" | "allowance" | "routine";
 export type RoutinePhase = "work" | "break";
+export type UnlockKind = "unbreakable" | "random_text" | "passcode" | "cooldown";
 
 export interface BlockProfileSummary {
   id: string;
@@ -47,6 +48,9 @@ export interface BlockProfileSummary {
   locked: boolean;
   actively_blocking: boolean;
   remaining_secs: number;
+  unlock_kind?: UnlockKind;
+  target_summary?: string;
+  can_extend?: boolean;
   allowance_remaining_secs?: number;
   allowance_daily_budget_secs?: number;
   routine_phase?: RoutinePhase;
@@ -54,7 +58,13 @@ export interface BlockProfileSummary {
   routine_phase_remaining_secs?: number;
 }
 
-export type NmCommandAction = "start_block" | "start_quick_lock" | "request_sync";
+export type NmCommandAction =
+  | "start_block"
+  | "start_quick_lock"
+  | "request_sync"
+  | "extend_block"
+  | "block_site"
+  | "open_ui";
 
 export type HbServerMessage =
   | {
@@ -115,6 +125,22 @@ export type HbClientMessage =
     }
   | {
       type: "request_sync";
+      request_id?: string;
+    }
+  | {
+      type: "extend_block";
+      block_id: string;
+      add_seconds: number;
+      request_id?: string;
+    }
+  | {
+      type: "block_site";
+      domain: string;
+      duration_secs?: number;
+      request_id?: string;
+    }
+  | {
+      type: "open_ui";
       request_id?: string;
     };
 
@@ -300,6 +326,12 @@ export function evaluateYoutubeAccess(
   const allowedHandles = new Set(
     rule.handles.map((h) => normalizeHandle(h)).filter((h): h is string => !!h)
   );
+
+  // In blocklist mode with no channel/handle rules, only URL-level surface blocks above apply;
+  // do not stall /watch, /live, /channel, /@handle, or /embed pages waiting for channel IDs.
+  if (rule.mode === "blocklist" && allowedIds.size === 0 && allowedHandles.size === 0) {
+    return { action: "allow", reason: "no channel rules in blocklist" };
+  }
 
   const needsChannelVerification =
     classified.pageType === "watch" ||

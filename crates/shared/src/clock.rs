@@ -77,6 +77,7 @@ pub struct ClockTickOutcome {
     pub lock_expired: bool,
     pub effective_changed: bool,
     pub wall_jump_detected: bool,
+    pub allowance_sync_due: bool,
 }
 
 /// Tracks lock expiry, schedules, allowances, and routines against monotonic uptime and SNTP,
@@ -86,6 +87,7 @@ pub struct LockClockTracker {
     last_tick_wall_utc: DateTime<Utc>,
     trusted_utc: DateTime<Utc>,
     last_checkpoint_mono_ms: u64,
+    last_allowance_broadcast_mono_ms: u64,
 }
 
 impl LockClockTracker {
@@ -97,6 +99,7 @@ impl LockClockTracker {
             last_tick_wall_utc: wall,
             trusted_utc: wall,
             last_checkpoint_mono_ms: mono,
+            last_allowance_broadcast_mono_ms: mono,
         }
     }
 
@@ -181,6 +184,7 @@ impl LockClockTracker {
         let verified_day = verified_utc.map(|dt| dt.format("%Y-%m-%d").to_string());
 
         let mut lock_expired = false;
+        let mut allowance_progressed = false;
 
         for block in &mut state.blocks {
             if !block.enabled {
@@ -227,9 +231,13 @@ impl LockClockTracker {
                         && active_allowance_ids.contains(&block.id)
                         && *used_today_secs < *daily_budget_secs
                     {
+                        let prev = *used_today_secs;
                         *used_today_secs = used_today_secs
                             .saturating_add(delta_mono_secs)
                             .min(*daily_budget_secs);
+                        if *used_today_secs != prev {
+                            allowance_progressed = true;
+                        }
                     }
                 }
                 LockType::Routine {
@@ -294,11 +302,21 @@ impl LockClockTracker {
             state.last_checkpoint_utc = self.trusted_utc;
         }
 
+        let allowance_sync_due = if allowance_progressed
+            && (rebooted || now_mono.saturating_sub(self.last_allowance_broadcast_mono_ms) >= 5_000)
+        {
+            self.last_allowance_broadcast_mono_ms = now_mono;
+            true
+        } else {
+            false
+        };
+
         ClockTickOutcome {
             should_checkpoint,
             lock_expired,
             effective_changed,
             wall_jump_detected,
+            allowance_sync_due,
         }
     }
 }

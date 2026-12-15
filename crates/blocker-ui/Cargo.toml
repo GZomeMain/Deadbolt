@@ -6,9 +6,10 @@ license.workspace = true
 
 [features]
 default = []
-dev-bypass = ["shared/dev-bypass"]
+dev-bypass = ["shared/dev-bypass", "blocker-svc/dev-bypass"]
 
 [dependencies]
+blocker-svc = { path = "../blocker-svc" }
 chrono.workspace = true
 eframe.workspace = true
 hex.workspace = true
