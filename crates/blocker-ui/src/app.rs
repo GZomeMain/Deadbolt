@@ -24,7 +24,7 @@ use crate::prefs::{
 use crate::shortcuts::{detect_installed_browsers, discover_apps, DiscoveredApp, InstalledBrowser};
 use crate::theme::{
     self, ACCENT_CRIMSON, ACCENT_OCHRE, ACCENT_SAGE, ACCENT_VERMILION, BG_CANVAS, BG_PANEL,
-    BG_ROW, BG_TOPBAR, BORDER_PANEL, DIVIDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BG_ROW, BG_TOPBAR, DIVIDER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::tray::{
     acquire_single_instance, play_alert_chime, SingleInstanceGuard, TrayAction, TrayController,
@@ -1479,9 +1479,9 @@ impl eframe::App for DeadboltApp {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
-        // Top bar (#141412 + 1px #2E2E2A bottom hairline)
+        // Top bar (#121210 + 1px #2A2A26 bottom hairline)
         egui::TopBottomPanel::top("deadbolt_topbar")
-            .exact_height(48.0)
+            .exact_height(50.0)
             .frame(
                 egui::Frame::none()
                     .fill(BG_TOPBAR)
@@ -1499,16 +1499,16 @@ impl eframe::App for DeadboltApp {
                 );
 
                 ui.horizontal_centered(|ui| {
-                    theme::paint_deadbolt_mark(ui, 20.0);
+                    theme::paint_deadbolt_mark(ui, 19.0);
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("DEADBOLT")
-                            .font(FontId::new(15.0, FontFamily::Name("display".into())))
+                            .font(FontId::new(14.5, FontFamily::Name("display".into())))
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
 
-                    ui.add_space(22.0);
+                    ui.add_space(20.0);
 
                     // 4 clear tabs: Home, Blocks, Activity, Browsers
                     for (view, label) in [
@@ -1517,35 +1517,7 @@ impl eframe::App for DeadboltApp {
                         (NavView::Activity, "Activity"),
                         (NavView::Browsers, "Browsers"),
                     ] {
-                        let active = self.active_view == view;
-                        let text_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
-                        let resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(label).size(13.5).strong().color(text_col),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .min_size(Vec2::new(0.0, 44.0)),
-                        );
-                        if resp.hovered() && !active {
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(resp.rect.left() + 6.0, top_rect.bottom() - 1.0),
-                                    egui::pos2(resp.rect.right() - 6.0, top_rect.bottom() - 1.0),
-                                ],
-                                Stroke::new(2.0_f32, DIVIDER),
-                            );
-                        }
-                        if active {
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(resp.rect.left() + 4.0, top_rect.bottom() - 1.0),
-                                    egui::pos2(resp.rect.right() - 4.0, top_rect.bottom() - 1.0),
-                                ],
-                                Stroke::new(2.0_f32, ACCENT_VERMILION),
-                            );
-                        }
-                        if resp.clicked() {
+                        if theme::nav_tab(ui, self.active_view == view, label).clicked() {
                             self.active_view = view;
                             if view == NavView::Activity {
                                 self.ipc.send(IpcCommand::FetchActivityLog(150));
@@ -1554,20 +1526,39 @@ impl eframe::App for DeadboltApp {
                                 self.refresh_diagnostics();
                             }
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                     }
 
-                    // Right side: status indicator, settings popover button, and update badge
+                    // Right side: status pill, update badge, settings toggle
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let settings_label = if self.settings_open {
-                            "Settings *"
-                        } else {
-                            "Settings"
-                        };
-                        if theme::secondary_small_button(ui, settings_label, true)
-                            .on_hover_text("App zoom, tray behavior, autostart, notifications, and updates")
-                            .clicked()
-                        {
+                        let settings_resp = ui.scope(|ui| {
+                            let widgets = &mut ui.style_mut().visuals.widgets;
+                            if self.settings_open {
+                                widgets.inactive.weak_bg_fill =
+                                    ACCENT_VERMILION.gamma_multiply(0.18);
+                                widgets.inactive.bg_fill = ACCENT_VERMILION.gamma_multiply(0.18);
+                                widgets.inactive.bg_stroke =
+                                    Stroke::new(1.0_f32, ACCENT_VERMILION);
+                            } else {
+                                widgets.inactive.weak_bg_fill = theme::BG_BTN_SECONDARY;
+                                widgets.inactive.bg_fill = theme::BG_BTN_SECONDARY;
+                                widgets.inactive.bg_stroke =
+                                    Stroke::new(1.0_f32, theme::BORDER_BTN_SECONDARY);
+                            }
+                            widgets.hovered.weak_bg_fill = theme::BG_BTN_HOVER;
+                            widgets.hovered.bg_fill = theme::BG_BTN_HOVER;
+                            widgets.hovered.bg_stroke =
+                                Stroke::new(1.0_f32, theme::BORDER_BTN_HOVER);
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new("Settings").size(12.5).color(TEXT_PRIMARY),
+                                )
+                                .min_size(Vec2::new(0.0, 28.0))
+                                .rounding(theme::CONTROL_ROUNDING),
+                            )
+                        })
+                        .inner;
+                        if settings_resp.clicked() {
                             self.settings_open = !self.settings_open;
                             if self.settings_open {
                                 self.refresh_diagnostics();
@@ -1578,7 +1569,7 @@ impl eframe::App for DeadboltApp {
 
                         if let Some(rel) = self.available_update.clone() {
                             if theme::vermilion_button(ui, &format!("Update v{}", rel.version))
-                                .on_hover_text("Click to review and install the new release")
+                                .on_hover_text("Review and install update")
                                 .clicked()
                             {
                                 self.update_install_error = None;
@@ -1587,44 +1578,21 @@ impl eframe::App for DeadboltApp {
                             ui.add_space(6.0);
                         }
 
-                        let ver = self
-                            .service_status
-                            .as_ref()
-                            .map(|s| s.rules_version)
-                            .unwrap_or(0);
-                        ui.label(
-                            RichText::new(format!("v{ver}"))
-                                .monospace()
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(6.0);
-
                         let (dot_col, status_txt) = if self.service_error.is_some() {
-                            (ACCENT_CRIMSON, "OFFLINE")
+                            (ACCENT_CRIMSON, "Offline")
                         } else if self
                             .service_status
                             .as_ref()
                             .map(|s| s.locked)
                             .unwrap_or(false)
                         {
-                            (ACCENT_VERMILION, "LOCKED")
+                            (ACCENT_VERMILION, "Locked")
                         } else if self.service_status.is_some() {
-                            (ACCENT_SAGE, "ONLINE")
+                            (ACCENT_SAGE, "Online")
                         } else {
-                            (ACCENT_OCHRE, "CONNECTING")
+                            (ACCENT_OCHRE, "Connecting")
                         };
-
-                        ui.label(
-                            RichText::new(status_txt)
-                                .size(11.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 4.0, dot_col);
+                        theme::status_dot_pill(ui, status_txt, dot_col);
                     });
                 });
             });
@@ -1638,23 +1606,36 @@ impl eframe::App for DeadboltApp {
             .show(ctx, |ui| {
                 if let Some(err) = self.service_error.clone() {
                     egui::Frame::none()
-                        .fill(ACCENT_CRIMSON.gamma_multiply(0.16))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_CRIMSON.gamma_multiply(0.5)))
-                        .rounding(theme::CONTROL_ROUNDING)
-                        .inner_margin(10.0)
+                        .fill(ACCENT_CRIMSON.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_CRIMSON.gamma_multiply(0.45)))
+                        .rounding(theme::PANEL_ROUNDING)
+                        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("BlockerSvc offline — {err}"))
+                                    RichText::new("Service offline")
                                         .strong()
-                                        .color(TEXT_PRIMARY),
+                                        .color(ACCENT_CRIMSON),
                                 );
-                                if theme::secondary_button(ui, "Retry").clicked() {
-                                    self.ipc.send(IpcCommand::Refresh);
-                                }
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(12.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::secondary_small_button(ui, "Retry", true)
+                                            .clicked()
+                                        {
+                                            self.ipc.send(IpcCommand::Refresh);
+                                        }
+                                    },
+                                );
                             });
                         });
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                 }
 
                 egui::ScrollArea::vertical()
@@ -1680,7 +1661,7 @@ impl DeadboltApp {
             return;
         };
         let accent = if is_err { ACCENT_CRIMSON } else { ACCENT_SAGE };
-        let title = if is_err { "Action Blocked" } else { "Deadbolt" };
+        let title = if is_err { "Action Blocked" } else { "Saved" };
 
         egui::Area::new(egui::Id::new("deadbolt_toast_notification"))
             .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
@@ -1688,13 +1669,13 @@ impl DeadboltApp {
             .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.7)))
+                    .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.65)))
                     .rounding(theme::PANEL_ROUNDING)
                     .shadow(egui::epaint::Shadow {
-                        offset: Vec2::new(0.0, 6.0),
-                        blur: 18.0,
+                        offset: Vec2::new(0.0, 8.0),
+                        blur: 22.0,
                         spread: 0.0,
-                        color: Color32::from_black_alpha(140),
+                        color: Color32::from_black_alpha(150),
                     })
                     .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
@@ -1702,8 +1683,8 @@ impl DeadboltApp {
                         ui.set_min_width(240.0);
                         ui.horizontal(|ui| {
                             let (dot_r, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot_r.center(), 4.0, accent);
+                                ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 3.5, accent);
                             ui.label(
                                 RichText::new(title)
                                     .size(11.5)
@@ -1713,19 +1694,7 @@ impl DeadboltApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("×")
-                                                    .size(14.0)
-                                                    .color(TEXT_MUTED),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE),
-                                        )
-                                        .on_hover_text("Dismiss")
-                                        .clicked()
-                                    {
+                                    if theme::icon_close_button(ui, "Dismiss").clicked() {
                                         self.toast = None;
                                     }
                                 },
@@ -1741,78 +1710,93 @@ impl DeadboltApp {
         if !self.settings_open {
             return;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings_open = false;
+            return;
+        }
+
         let mut open = self.settings_open;
-        egui::Window::new("Deadbolt Settings")
+        egui::Window::new("Settings")
             .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-18.0, 56.0))
-            .fixed_size(Vec2::new(340.0, 0.0))
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
-                    .rounding(theme::PANEL_ROUNDING)
-                    .inner_margin(16.0),
-            )
+            .fixed_size(Vec2::new(336.0, 0.0))
+            .frame(theme::popover_frame())
             .show(ctx, |ui| {
-                theme::section_label(ui, "INTERFACE");
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Settings")
+                            .size(15.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_close_button(ui, "Close").clicked() {
+                            self.settings_open = false;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                theme::section_label(ui, "DISPLAY");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("UI Zoom:").size(13.0).color(TEXT_SECONDARY));
-                    let current_zoom_label = format_zoom_pct(self.prefs.zoom_factor);
-                    egui::ComboBox::from_id_salt("settings_zoom_combo")
-                        .width(80.0)
-                        .selected_text(current_zoom_label)
-                        .show_ui(ui, |ui| {
+                    ui.label(RichText::new("Scale").size(13.0).color(TEXT_SECONDARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::segmented_track(ui, |ui| {
                             for &preset in &ZOOM_PRESETS {
                                 let selected = (self.prefs.zoom_factor - preset).abs() < 0.01;
-                                if ui
-                                    .selectable_label(selected, format_zoom_pct(preset))
-                                    .clicked()
+                                if theme::segmented_option(
+                                    ui,
+                                    true,
+                                    selected,
+                                    &format_zoom_pct(preset),
+                                )
+                                .clicked()
                                 {
                                     self.set_zoom(ctx, preset);
                                 }
                             }
                         });
+                    });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 theme::hairline_divider(ui);
+                ui.add_space(12.0);
+                theme::section_label(ui, "BEHAVIOR");
                 ui.add_space(8.0);
-                theme::section_label(ui, "TRAY & NOTIFICATIONS");
+                if theme::toggle_switch(
+                    ui,
+                    &mut self.prefs.minimize_to_tray,
+                    "Minimize to tray on close",
+                )
+                .changed()
+                {
+                    self.prefs.save();
+                }
                 ui.add_space(4.0);
-                if ui
-                    .checkbox(
-                        &mut self.prefs.minimize_to_tray,
-                        "Minimize to system tray when closing window",
-                    )
+                if theme::toggle_switch(
+                    ui,
+                    &mut self.prefs.notify_phase_and_expiry,
+                    "Lock & break notifications",
+                )
+                .changed()
+                {
+                    self.prefs.save();
+                }
+                ui.add_space(4.0);
+                if theme::toggle_switch(ui, &mut self.prefs.sound_alerts, "Alert sounds")
                     .changed()
                 {
                     self.prefs.save();
                 }
-                if ui
-                    .checkbox(
-                        &mut self.prefs.notify_phase_and_expiry,
-                        "Show tray notifications on lock expiry & Routine phase shifts",
-                    )
-                    .changed()
-                {
-                    self.prefs.save();
-                }
-                if ui
-                    .checkbox(
-                        &mut self.prefs.sound_alerts,
-                        "Play chime on Routine Work/Break & expiry alerts",
-                    )
-                    .changed()
-                {
-                    self.prefs.save();
-                }
+                ui.add_space(4.0);
 
                 let mut autostart = self.diagnostics.autostart_enabled;
-                if ui
-                    .checkbox(&mut autostart, "Launch Deadbolt minimized at Windows login")
+                if theme::toggle_switch(ui, &mut autostart, "Launch minimized at login")
                     .changed()
                 {
                     if let Ok(exe) = std::env::current_exe() {
@@ -1821,64 +1805,68 @@ impl DeadboltApp {
                                 self.diagnostics.autostart_enabled = autostart;
                                 self.toast = Some((
                                     if autostart {
-                                        "Enabled Deadbolt launch at Windows login.".into()
+                                        "Enabled launch at login.".into()
                                     } else {
-                                        "Disabled Deadbolt launch at Windows login.".into()
+                                        "Disabled launch at login.".into()
                                     },
                                     false,
                                 ));
                             }
                             Err(e) => {
-                                self.toast = Some((format!("Autostart update failed: {e}"), true));
+                                self.toast = Some((format!("Autostart failed: {e}"), true));
                             }
                         }
                     }
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 theme::hairline_divider(ui);
+                ui.add_space(12.0);
+                theme::section_label(ui, "SYSTEM");
                 ui.add_space(8.0);
-                theme::section_label(ui, "SERVICES & UPDATES");
-                ui.add_space(4.0);
-                let svc_txt = match self.diagnostics.svc_state {
-                    SvcHealthState::Running => "Running",
-                    SvcHealthState::Stopped => "Stopped",
-                    SvcHealthState::StopPending => "Stopping",
-                    SvcHealthState::NotInstalledOrDenied => "Not installed / dev mode",
+
+                let svc_pill = match self.diagnostics.svc_state {
+                    SvcHealthState::Running => ("Service: Running", ACCENT_SAGE),
+                    SvcHealthState::Stopped => ("Service: Stopped", ACCENT_CRIMSON),
+                    SvcHealthState::StopPending => ("Service: Stopping", ACCENT_OCHRE),
+                    SvcHealthState::NotInstalledOrDenied => ("Service: Dev mode", TEXT_MUTED),
                 };
-                let wd_txt = match self.diagnostics.watchdog_state {
-                    SvcHealthState::Running => "Running",
-                    SvcHealthState::Stopped => "Stopped",
-                    SvcHealthState::StopPending => "Stopping",
-                    SvcHealthState::NotInstalledOrDenied => "Not installed / dev mode",
+                let wd_pill = match self.diagnostics.watchdog_state {
+                    SvcHealthState::Running => ("Guard: Running", ACCENT_SAGE),
+                    SvcHealthState::Stopped => ("Guard: Stopped", ACCENT_CRIMSON),
+                    SvcHealthState::StopPending => ("Guard: Stopping", ACCENT_OCHRE),
+                    SvcHealthState::NotInstalledOrDenied => ("Guard: Dev mode", TEXT_MUTED),
                 };
-                ui.label(
-                    RichText::new(format!("BlockerSvc: {svc_txt}  ·  Watchdog: {wd_txt}"))
-                        .size(12.0)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let lbl = if self.update_checking {
-                        "Checking..."
-                    } else {
-                        "Check for Updates"
-                    };
-                    if ui
-                        .add_enabled(!self.update_checking, egui::Button::new(lbl))
-                        .clicked()
-                    {
-                        self.trigger_manual_update_check(ctx);
-                    }
+                    theme::status_dot_pill(ui, svc_pill.0, svc_pill.1);
+                    theme::status_dot_pill(ui, wd_pill.0, wd_pill.1);
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("v{CURRENT_VERSION}"))
                             .monospace()
-                            .size(11.5)
+                            .size(12.0)
                             .color(TEXT_MUTED),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = if self.update_checking {
+                            "Checking..."
+                        } else {
+                            "Check for Updates"
+                        };
+                        if theme::secondary_button_enabled(ui, !self.update_checking, lbl)
+                            .clicked()
+                        {
+                            self.trigger_manual_update_check(ctx);
+                        }
+                    });
                 });
             });
-        self.settings_open = open;
+        if !open {
+            self.settings_open = false;
+        }
     }
 
     fn render_update_modal(&mut self, ctx: &egui::Context) {
@@ -1899,18 +1887,19 @@ impl DeadboltApp {
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
-                    .rounding(theme::PANEL_ROUNDING)
-                    .inner_margin(20.0),
-            )
+            .frame(theme::modal_frame())
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(500.0, 0.0))
             .show(ctx, |ui| {
-                theme::section_label(ui, "UPDATE AVAILABLE");
-                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    theme::section_label(ui, "UPDATE AVAILABLE");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_close_button(ui, "Close").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(&release.title)
                         .size(17.0)
@@ -1918,28 +1907,26 @@ impl DeadboltApp {
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(
-                    RichText::new(format!(
-                        "Installed: v{CURRENT_VERSION}   ->   Latest: v{}",
-                        release.version
-                    ))
-                    .monospace()
-                    .size(12.0)
-                    .color(TEXT_SECONDARY),
+                    RichText::new(format!("v{CURRENT_VERSION} -> v{}", release.version))
+                        .monospace()
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 if locked {
                     egui::Frame::none()
                         .fill(ACCENT_OCHRE.gamma_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_OCHRE.gamma_multiply(0.6)))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_OCHRE.gamma_multiply(0.5)))
                         .rounding(theme::CONTROL_ROUNDING)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.label(
                                 RichText::new(
-                                    "An active lock is running — your lock state and end time will be saved before updating and resumed automatically.",
+                                    "Active lock state will be preserved and resumed automatically.",
                                 )
+                                .size(12.5)
                                 .strong()
                                 .color(ACCENT_OCHRE),
                             );
@@ -1951,7 +1938,7 @@ impl DeadboltApp {
                     .fill(BG_ROW)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_ROW))
                     .rounding(theme::CONTROL_ROUNDING)
-                    .inner_margin(10.0)
+                    .inner_margin(12.0)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         egui::ScrollArea::vertical()
@@ -1970,11 +1957,9 @@ impl DeadboltApp {
                 if release.installer_asset.is_none() {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(
-                            "This release does not include a Deadbolt-Setup-*.exe installer asset.",
-                        )
-                        .size(12.0)
-                        .color(ACCENT_OCHRE),
+                        RichText::new("No Windows installer asset found for this release.")
+                            .size(12.0)
+                            .color(ACCENT_OCHRE),
                     );
                 }
 
@@ -1983,9 +1968,9 @@ impl DeadboltApp {
                     ui.label(RichText::new(err).size(12.5).color(ACCENT_CRIMSON));
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal_wrapped(|ui| {
-                    if theme::secondary_button(ui, "Skip this version").clicked() {
+                    if theme::secondary_button(ui, "Skip Version").clicked() {
                         self.prefs.skipped_version = Some(release.version.clone());
                         self.prefs.save();
                         self.available_update = None;
@@ -1995,7 +1980,7 @@ impl DeadboltApp {
                         close_modal = true;
                     }
                     if !release.html_url.is_empty()
-                        && theme::secondary_button(ui, "View on GitHub").clicked()
+                        && theme::secondary_button(ui, "GitHub").clicked()
                     {
                         if let Err(e) = updater::shell_open_target(&release.html_url, "open") {
                             self.update_install_error = Some(e);
@@ -2008,19 +1993,9 @@ impl DeadboltApp {
                         let btn_text = if self.update_installing {
                             "Downloading..."
                         } else {
-                            "Download & Install"
+                            "Install Update"
                         };
-                        if ui
-                            .add_enabled(
-                                can_install,
-                                egui::Button::new(
-                                    RichText::new(btn_text).strong().color(Color32::WHITE),
-                                )
-                                .fill(ACCENT_VERMILION)
-                                .rounding(theme::CONTROL_ROUNDING),
-                            )
-                            .clicked()
-                        {
+                        if theme::vermilion_button_enabled(ui, can_install, btn_text).clicked() {
                             self.update_installing = true;
                             self.update_install_error = None;
                             self.update_install_rx = Some(updater::spawn_download_and_install(
@@ -2056,27 +2031,29 @@ impl DeadboltApp {
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER_PANEL))
-                    .rounding(theme::PANEL_ROUNDING)
-                    .inner_margin(20.0),
-            )
+            .frame(theme::modal_frame())
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(500.0, 0.0))
+            .fixed_size(Vec2::new(480.0, 0.0))
             .show(ctx, |ui| match &mut modal {
                 UnlockModalState::Loading { block_name } => {
-                    theme::section_label(ui, "UNLOCK CHALLENGE");
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!("Requesting challenge for {block_name}..."))
-                            .strong(),
-                    );
-                    ui.spinner();
-                    if theme::secondary_button(ui, "Cancel").clicked() {
-                        keep_open = false;
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Unlock {block_name}"))
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_close_button(ui, "Cancel").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading challenge...").color(TEXT_SECONDARY));
+                    });
                 }
                 UnlockModalState::RandomText {
                     block_id,
@@ -2085,15 +2062,21 @@ impl DeadboltApp {
                     error,
                     submitting,
                 } => {
-                    theme::section_label(ui, "RANDOM TEXT UNLOCK");
-                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Unlock '{block_name}'"))
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_close_button(ui, "Cancel").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
                     ui.label(
-                        RichText::new(format!("Type exact string to unlock '{block_name}'"))
-                            .size(15.5)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new("Paste is strictly disabled. Characters must match exactly.")
+                        RichText::new("Type the text below exactly (paste disabled).")
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                     );
@@ -2132,7 +2115,8 @@ impl DeadboltApp {
                     let typed_cnt = guard.typed.chars().count();
                     let total_cnt = guard.expected.chars().count();
                     ui.label(
-                        RichText::new(format!("Progress: {typed_cnt} / {total_cnt} characters"))
+                        RichText::new(format!("{typed_cnt} / {total_cnt}"))
+                            .monospace()
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
@@ -2151,7 +2135,7 @@ impl DeadboltApp {
                     }
                     if guard.paste_blocked {
                         ui.label(
-                            RichText::new("Paste / multi-character input blocked.")
+                            RichText::new("Paste blocked.")
                                 .size(12.0)
                                 .color(ACCENT_CRIMSON),
                         );
@@ -2166,18 +2150,12 @@ impl DeadboltApp {
                             keep_open = false;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !*submitting && guard.is_complete_match(),
-                                    egui::Button::new(
-                                        RichText::new("Submit Unlock")
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(ACCENT_VERMILION)
-                                    .rounding(theme::CONTROL_ROUNDING),
-                                )
-                                .clicked()
+                            if theme::vermilion_button_enabled(
+                                ui,
+                                !*submitting && guard.is_complete_match(),
+                                "Unlock",
+                            )
+                            .clicked()
                             {
                                 *submitting = true;
                                 self.ipc.send(IpcCommand::SubmitUnlockChallenge {
@@ -2196,12 +2174,23 @@ impl DeadboltApp {
                     backoff_until,
                     submitting,
                 } => {
-                    theme::section_label(ui, "PASSCODE UNLOCK");
-                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Unlock '{block_name}'"))
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_close_button(ui, "Cancel").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
                     ui.label(
-                        RichText::new(format!("Enter passcode to unlock '{block_name}'"))
-                            .size(15.5)
-                            .strong(),
+                        RichText::new("Enter passcode")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
                     );
                     ui.add_space(8.0);
                     let backoff_rem = backoff_until
@@ -2217,7 +2206,7 @@ impl DeadboltApp {
                     );
                     if backoff_rem > 0.0 {
                         ui.label(
-                            RichText::new(format!("Backoff active: wait {:.1}s", backoff_rem))
+                            RichText::new(format!("Wait {:.1}s", backoff_rem))
                                 .monospace()
                                 .color(ACCENT_OCHRE),
                         );
@@ -2230,16 +2219,12 @@ impl DeadboltApp {
                             keep_open = false;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !*submitting && backoff_rem <= 0.0 && !input.is_empty(),
-                                    egui::Button::new(
-                                        RichText::new("Unlock").strong().color(Color32::WHITE),
-                                    )
-                                    .fill(ACCENT_VERMILION)
-                                    .rounding(theme::CONTROL_ROUNDING),
-                                )
-                                .clicked()
+                            if theme::vermilion_button_enabled(
+                                ui,
+                                !*submitting && backoff_rem <= 0.0 && !input.is_empty(),
+                                "Unlock",
+                            )
+                            .clicked()
                             {
                                 *submitting = true;
                                 self.ipc.send(IpcCommand::SubmitUnlockChallenge {
@@ -2259,13 +2244,19 @@ impl DeadboltApp {
                     error,
                     submitting,
                 } => {
-                    theme::section_label(ui, "COOLDOWN UNLOCK");
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("Cooldown timer for '{block_name}'"))
-                            .size(15.5)
-                            .strong(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Unlock '{block_name}'"))
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_close_button(ui, "Cancel").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
                     ui.add_space(8.0);
                     if *remaining_secs > 0 && last_poll.elapsed() >= Duration::from_secs(1) {
                         *last_poll = Instant::now();
@@ -2276,12 +2267,12 @@ impl DeadboltApp {
                     let frac = (total - (*remaining_secs as f32)) / total;
                     ui.label(
                         RichText::new(if *remaining_secs > 0 {
-                            format!("Remaining wait: {}", format_hms(*remaining_secs))
+                            format_hms(*remaining_secs)
                         } else {
-                            "Cooldown elapsed — ready to unlock.".into()
+                            "Ready to unlock".into()
                         })
                         .monospace()
-                        .size(20.0)
+                        .size(24.0)
                         .strong()
                         .color(if *remaining_secs > 0 {
                             ACCENT_OCHRE

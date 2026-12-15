@@ -5,29 +5,29 @@ use eframe::egui::{
     TextStyle, Vec2,
 };
 
-// Warm Matte Carbon & Signal Vermilion Palette (high-contrast layered hierarchy)
-pub const BG_CANVAS: Color32 = Color32::from_rgb(0x0C, 0x0C, 0x0B);
-pub const BG_TOPBAR: Color32 = Color32::from_rgb(0x14, 0x14, 0x12);
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x18, 0x18, 0x16);
-pub const BG_ROW: Color32 = Color32::from_rgb(0x20, 0x20, 0x1D);
-pub const BG_INPUT: Color32 = Color32::from_rgb(0x11, 0x11, 0x10);
-pub const BG_CHECKBOX: Color32 = Color32::from_rgb(0x12, 0x12, 0x10);
-pub const BG_BTN_SECONDARY: Color32 = Color32::from_rgb(0x24, 0x24, 0x21);
-pub const BG_BTN_HOVER: Color32 = Color32::from_rgb(0x2F, 0x2F, 0x2A);
+// Warm Matte Carbon & Signal Vermilion Palette (modern layered surfaces)
+pub const BG_CANVAS: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0A);
+pub const BG_TOPBAR: Color32 = Color32::from_rgb(0x12, 0x12, 0x10);
+pub const BG_PANEL: Color32 = Color32::from_rgb(0x16, 0x16, 0x14);
+pub const BG_ROW: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1B);
+pub const BG_INPUT: Color32 = Color32::from_rgb(0x10, 0x10, 0x0F);
+pub const BG_CHECKBOX: Color32 = Color32::from_rgb(0x14, 0x14, 0x12);
+pub const BG_BTN_SECONDARY: Color32 = Color32::from_rgb(0x23, 0x23, 0x20);
+pub const BG_BTN_HOVER: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x29);
 pub const BG_HOVER: Color32 = BG_BTN_HOVER;
 
-pub const BORDER_PANEL: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x2A);
-pub const BORDER_ROW: Color32 = Color32::from_rgb(0x33, 0x33, 0x2E);
-pub const BORDER_INPUT: Color32 = Color32::from_rgb(0x3D, 0x3D, 0x37);
-pub const BORDER_CHECKBOX: Color32 = Color32::from_rgb(0x4A, 0x4A, 0x43);
-pub const BORDER_BTN_SECONDARY: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x34);
-pub const BORDER_BTN_HOVER: Color32 = Color32::from_rgb(0x4D, 0x4D, 0x45);
+pub const BORDER_PANEL: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x26);
+pub const BORDER_ROW: Color32 = Color32::from_rgb(0x30, 0x30, 0x2B);
+pub const BORDER_INPUT: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x34);
+pub const BORDER_CHECKBOX: Color32 = Color32::from_rgb(0x46, 0x46, 0x3F);
+pub const BORDER_BTN_SECONDARY: Color32 = Color32::from_rgb(0x36, 0x36, 0x30);
+pub const BORDER_BTN_HOVER: Color32 = Color32::from_rgb(0x4A, 0x4A, 0x42);
 pub const DIVIDER: Color32 = BORDER_PANEL;
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEC, 0xEA, 0xE4);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA1, 0x9E, 0x94);
-pub const TEXT_LABEL: Color32 = Color32::from_rgb(0x9A, 0x97, 0x8E);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6E, 0x6B, 0x63);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEE, 0xEC, 0xE6);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA3, 0xA0, 0x96);
+pub const TEXT_LABEL: Color32 = Color32::from_rgb(0x8E, 0x8B, 0x82);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6C, 0x69, 0x61);
 
 pub const ACCENT_VERMILION: Color32 = Color32::from_rgb(0xE8, 0x5D, 0x2A);
 pub const ACCENT_VERMILION_HOVER: Color32 = Color32::from_rgb(0xF2, 0x6D, 0x3D);
@@ -35,9 +35,10 @@ pub const ACCENT_SAGE: Color32 = Color32::from_rgb(0x4D, 0x9A, 0x6A);
 pub const ACCENT_OCHRE: Color32 = Color32::from_rgb(0xD9, 0x9B, 0x26);
 pub const ACCENT_CRIMSON: Color32 = Color32::from_rgb(0xC9, 0x3B, 0x3B);
 
-pub const PANEL_ROUNDING: Rounding = Rounding::same(5.0);
-pub const CONTROL_ROUNDING: Rounding = Rounding::same(4.0);
-pub const TAG_ROUNDING: Rounding = Rounding::same(3.0);
+pub const MODAL_ROUNDING: Rounding = Rounding::same(10.0);
+pub const PANEL_ROUNDING: Rounding = Rounding::same(8.0);
+pub const CONTROL_ROUNDING: Rounding = Rounding::same(6.0);
+pub const PILL_ROUNDING: Rounding = Rounding::same(999.0);
 
 fn load_first_available_font(paths: &[&str]) -> Option<FontData> {
     for path in paths {
@@ -101,8 +102,21 @@ pub fn apply_precision_theme(ctx: &egui::Context) {
     visuals.code_bg_color = BG_INPUT;
     visuals.override_text_color = Some(TEXT_PRIMARY);
 
-    visuals.window_rounding = PANEL_ROUNDING;
+    visuals.window_rounding = MODAL_ROUNDING;
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_PANEL);
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 10.0),
+        blur: 28.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(150),
+    };
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 6.0),
+        blur: 18.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(130),
+    };
+    visuals.menu_rounding = CONTROL_ROUNDING;
 
     visuals.selection.bg_fill = ACCENT_VERMILION.gamma_multiply(0.28);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_VERMILION);
@@ -143,7 +157,7 @@ pub fn apply_precision_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.text_styles.insert(
         TextStyle::Body,
-        egui::FontId::new(14.0, FontFamily::Proportional),
+        egui::FontId::new(13.5, FontFamily::Proportional),
     );
     style.text_styles.insert(
         TextStyle::Button,
@@ -159,7 +173,7 @@ pub fn apply_precision_theme(ctx: &egui::Context) {
     );
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.interact_size.y = 28.0;
+    style.spacing.interact_size.y = 29.0;
     ctx.set_style(style);
 }
 
@@ -266,26 +280,49 @@ pub fn panel_frame() -> egui::Frame {
         .inner_margin(Margin::same(16.0))
 }
 
+pub fn modal_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+        .rounding(MODAL_ROUNDING)
+        .shadow(egui::epaint::Shadow {
+            offset: Vec2::new(0.0, 12.0),
+            blur: 32.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(165),
+        })
+        .inner_margin(Margin::same(20.0))
+}
+
+pub fn popover_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+        .rounding(MODAL_ROUNDING)
+        .shadow(egui::epaint::Shadow {
+            offset: Vec2::new(0.0, 10.0),
+            blur: 26.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(160),
+        })
+        .inner_margin(Margin::same(18.0))
+}
+
 pub fn row_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(BG_ROW)
         .stroke(Stroke::new(1.0_f32, BORDER_ROW))
         .rounding(CONTROL_ROUNDING)
-        .inner_margin(Margin::same(12.0))
+        .inner_margin(Margin::symmetric(12.0, 10.0))
 }
 
 pub fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text.to_ascii_uppercase())
-            .size(11.5)
+            .size(11.0)
             .strong()
             .color(TEXT_LABEL),
     );
-}
-
-pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    section_label(ui, title);
-    ui.label(RichText::new(subtitle).size(12.0).color(TEXT_SECONDARY));
 }
 
 pub fn hairline_divider(ui: &mut egui::Ui) {
@@ -295,15 +332,39 @@ pub fn hairline_divider(ui: &mut egui::Ui) {
 }
 
 pub fn status_tag(ui: &mut egui::Ui, text: &str, fg: Color32) {
-    let bg = fg.gamma_multiply(0.18);
+    let bg = fg.gamma_multiply(0.16);
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.45)))
-        .rounding(TAG_ROUNDING)
-        .inner_margin(Margin::symmetric(7.0, 2.0))
+        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.40)))
+        .rounding(PILL_ROUNDING)
+        .inner_margin(Margin::symmetric(8.0, 2.0))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg));
+            ui.label(RichText::new(text).size(10.5).strong().color(fg));
         });
+}
+
+pub fn status_dot_pill(ui: &mut egui::Ui, text: &str, dot_col: Color32) -> egui::Response {
+    egui::Frame::none()
+        .fill(BG_ROW)
+        .stroke(Stroke::new(1.0_f32, BORDER_ROW))
+        .rounding(PILL_ROUNDING)
+        .inner_margin(Margin::symmetric(9.0, 4.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.5, dot_col);
+                ui.label(
+                    RichText::new(text)
+                        .size(11.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+        })
+        .response
 }
 
 pub fn accent_row(
@@ -316,11 +377,11 @@ pub fn accent_row(
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, BORDER_ROW))
         .rounding(PANEL_ROUNDING)
-        .inner_margin(Margin::same(14.0))
+        .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.add_space(6.0);
+                ui.add_space(7.0);
                 ui.vertical(|ui| {
                     add_contents(ui);
                 });
@@ -329,30 +390,54 @@ pub fn accent_row(
 
     let rect = resp.response.rect;
     let bar_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 3.0, rect.top() + 7.0),
-        egui::pos2(rect.left() + 6.0, rect.bottom() - 7.0),
+        egui::pos2(rect.left() + 4.0, rect.top() + 8.0),
+        egui::pos2(rect.left() + 7.0, rect.bottom() - 8.0),
     );
-    ui.painter().rect_filled(bar_rect, TAG_ROUNDING, accent);
+    ui.painter().rect_filled(bar_rect, PILL_ROUNDING, accent);
 }
 
 pub fn vermilion_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let resp = ui.add(
-        egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
-            .fill(ACCENT_VERMILION)
-            .stroke(Stroke::new(1.0_f32, ACCENT_VERMILION_HOVER))
-            .rounding(CONTROL_ROUNDING),
+    vermilion_button_enabled(ui, true, label)
+}
+
+pub fn vermilion_button_enabled(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).strong().color(if enabled {
+            Color32::WHITE
+        } else {
+            TEXT_MUTED
+        }))
+        .fill(if enabled {
+            ACCENT_VERMILION
+        } else {
+            BG_BTN_SECONDARY
+        })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if enabled {
+                ACCENT_VERMILION_HOVER
+            } else {
+                BORDER_BTN_SECONDARY
+            },
+        ))
+        .rounding(CONTROL_ROUNDING),
     );
-    if resp.hovered() && resp.enabled() {
+    if resp.hovered() && enabled {
         ui.painter().rect_filled(
             resp.rect,
             CONTROL_ROUNDING,
-            ACCENT_VERMILION_HOVER.gamma_multiply(0.20),
+            ACCENT_VERMILION_HOVER.gamma_multiply(0.18),
         );
     }
     resp
 }
 
 pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    secondary_button_enabled(ui, true, label)
+}
+
+pub fn secondary_button_enabled(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
     ui.scope(|ui| {
         let widgets = &mut ui.style_mut().visuals.widgets;
         widgets.inactive.weak_bg_fill = BG_BTN_SECONDARY;
@@ -361,7 +446,11 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         widgets.hovered.weak_bg_fill = BG_BTN_HOVER;
         widgets.hovered.bg_fill = BG_BTN_HOVER;
         widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BTN_HOVER);
-        ui.button(RichText::new(label).color(TEXT_PRIMARY))
+        let col = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(label).color(col)).rounding(CONTROL_ROUNDING),
+        )
     })
     .inner
 }
@@ -375,7 +464,16 @@ pub fn secondary_small_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> 
         widgets.hovered.weak_bg_fill = BG_BTN_HOVER;
         widgets.hovered.bg_fill = BG_BTN_HOVER;
         widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BTN_HOVER);
-        ui.add_enabled(enabled, egui::Button::new(label).small())
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(
+                RichText::new(label)
+                    .size(12.0)
+                    .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+            )
+            .min_size(Vec2::new(0.0, 24.0))
+            .rounding(CONTROL_ROUNDING),
+        )
     })
     .inner
 }
@@ -389,16 +487,186 @@ pub fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
+pub fn icon_close_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    icon_close_button_enabled(ui, true, tooltip)
+}
+
+pub fn icon_close_button_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new("×")
+            .size(15.0)
+            .color(if enabled { TEXT_SECONDARY } else { TEXT_MUTED }),
+    )
+    .fill(Color32::TRANSPARENT)
+    .stroke(Stroke::NONE)
+    .rounding(CONTROL_ROUNDING)
+    .min_size(Vec2::new(24.0, 24.0));
+    let resp = ui.add_enabled(enabled, btn);
+    if resp.hovered() && enabled {
+        ui.painter()
+            .rect_filled(resp.rect, CONTROL_ROUNDING, BG_BTN_HOVER.gamma_multiply(0.7));
+    }
+    resp.on_hover_text(tooltip)
+}
+
+pub fn nav_tab(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let text_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let fill = if active {
+        BG_BTN_SECONDARY
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, BORDER_BTN_SECONDARY)
+    } else {
+        Stroke::NONE
+    };
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(13.0).strong().color(text_col))
+            .fill(fill)
+            .stroke(stroke)
+            .rounding(CONTROL_ROUNDING)
+            .min_size(Vec2::new(0.0, 30.0)),
+    );
+    if resp.hovered() && !active {
+        ui.painter().rect_filled(
+            resp.rect,
+            CONTROL_ROUNDING,
+            BG_BTN_HOVER.gamma_multiply(0.55),
+        );
+    }
+    if active {
+        ui.painter().line_segment(
+            [
+                egui::pos2(resp.rect.left() + 10.0, resp.rect.bottom() - 2.0),
+                egui::pos2(resp.rect.right() - 10.0, resp.rect.bottom() - 2.0),
+            ],
+            Stroke::new(2.0_f32, ACCENT_VERMILION),
+        );
+    }
+    resp
+}
+
+pub fn sub_tab(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(13.0).strong().color(col))
+            .fill(if active {
+                BG_ROW
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(Stroke::NONE)
+            .rounding(CONTROL_ROUNDING)
+            .min_size(Vec2::new(0.0, 28.0)),
+    );
+    if resp.hovered() && !active {
+        ui.painter().rect_filled(
+            resp.rect,
+            CONTROL_ROUNDING,
+            BG_BTN_HOVER.gamma_multiply(0.45),
+        );
+    }
+    if active {
+        ui.painter().line_segment(
+            [
+                egui::pos2(resp.rect.left() + 8.0, resp.rect.bottom() - 1.5),
+                egui::pos2(resp.rect.right() - 8.0, resp.rect.bottom() - 1.5),
+            ],
+            Stroke::new(2.0_f32, ACCENT_VERMILION),
+        );
+    }
+    resp
+}
+
+pub fn toggle_switch(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    toggle_switch_enabled(ui, true, checked, label)
+}
+
+pub fn toggle_switch_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    checked: &mut bool,
+    label: &str,
+) -> egui::Response {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            let switch_size = Vec2::new(34.0, 18.0);
+            let (rect, switch_resp) =
+                ui.allocate_exact_size(switch_size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+
+            let track_fill = if !enabled {
+                if *checked {
+                    ACCENT_VERMILION.gamma_multiply(0.35)
+                } else {
+                    BG_INPUT
+                }
+            } else if *checked {
+                ACCENT_VERMILION
+            } else if switch_resp.hovered() {
+                BG_BTN_HOVER
+            } else {
+                BG_BTN_SECONDARY
+            };
+            let track_stroke = if *checked && enabled {
+                Stroke::new(1.0_f32, ACCENT_VERMILION_HOVER)
+            } else {
+                Stroke::new(1.0_f32, BORDER_CHECKBOX)
+            };
+
+            ui.painter()
+                .rect_filled(rect, PILL_ROUNDING, track_fill);
+            ui.painter()
+                .rect_stroke(rect, PILL_ROUNDING, track_stroke);
+
+            let knob_x = if *checked {
+                rect.right() - 9.0
+            } else {
+                rect.left() + 9.0
+            };
+            let knob_col = if enabled {
+                if *checked {
+                    Color32::WHITE
+                } else {
+                    TEXT_SECONDARY
+                }
+            } else {
+                TEXT_MUTED
+            };
+            ui.painter()
+                .circle_filled(egui::pos2(knob_x, rect.center().y), 6.5, knob_col);
+
+            let lbl_resp = ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .size(13.0)
+                        .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .sense(if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                }),
+            );
+
+            let mut combined = switch_resp.union(lbl_resp);
+            if enabled && combined.clicked() {
+                *checked = !*checked;
+                combined.mark_changed();
+            }
+            combined
+        })
+        .inner;
+    resp
+}
+
 pub fn text_input<'a>(ui: &mut egui::Ui, edit: egui::TextEdit<'a>) -> egui::Response {
-    ui.scope(|ui| {
-        let visuals = &mut ui.style_mut().visuals;
-        visuals.extreme_bg_color = BG_INPUT;
-        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_VERMILION);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_INPUT);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BTN_HOVER);
-        ui.add(edit)
-    })
-    .inner
+    text_input_enabled(ui, true, edit)
 }
 
 pub fn text_input_enabled<'a>(
@@ -411,13 +679,15 @@ pub fn text_input_enabled<'a>(
         visuals.extreme_bg_color = BG_INPUT;
         visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_VERMILION);
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_INPUT);
+        visuals.widgets.inactive.rounding = CONTROL_ROUNDING;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BTN_HOVER);
-        ui.add_enabled(enabled, edit)
+        visuals.widgets.hovered.rounding = CONTROL_ROUNDING;
+        ui.add_enabled(enabled, edit.margin(Margin::symmetric(8.0, 5.0)))
     })
     .inner
 }
 
-/// Wraps a segmented toggle group in a `#111110` track with a `1px #33332E` border.
+/// Wraps a segmented toggle group in a `#10100F` track with a `1px #30302B` border.
 pub fn segmented_track(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
         .fill(BG_INPUT)
@@ -426,7 +696,7 @@ pub fn segmented_track(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::U
         .inner_margin(Margin::same(3.0))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 add_contents(ui);
             });
         });
@@ -441,14 +711,14 @@ pub fn segmented_option(
 ) -> egui::Response {
     let (fill, stroke, text_col) = if selected {
         (
-            ACCENT_VERMILION.gamma_multiply(0.24),
+            ACCENT_VERMILION.gamma_multiply(0.22),
             Stroke::new(1.0_f32, ACCENT_VERMILION),
             TEXT_PRIMARY,
         )
     } else {
         (
-            BG_ROW,
-            Stroke::new(1.0_f32, BORDER_BTN_SECONDARY),
+            Color32::TRANSPARENT,
+            Stroke::NONE,
             TEXT_SECONDARY,
         )
     };
@@ -460,24 +730,30 @@ pub fn segmented_option(
     )
     .fill(fill)
     .stroke(stroke)
-    .rounding(Rounding::same(3.0))
-    .min_size(Vec2::new(0.0, 26.0));
-    ui.add_enabled(enabled, btn)
+    .rounding(Rounding::same(4.0))
+    .min_size(Vec2::new(0.0, 24.0));
+    let resp = ui.add_enabled(enabled, btn);
+    if resp.hovered() && enabled && !selected {
+        ui.painter()
+            .rect_filled(resp.rect, Rounding::same(4.0), BG_BTN_HOVER.gamma_multiply(0.6));
+    }
+    resp
 }
 
 pub fn progress_bar(ui: &mut egui::Ui, fraction: f32, fill: Color32, height: f32) {
     let clamped = fraction.clamp(0.0, 1.0);
     let width = ui.available_width().max(60.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    ui.painter().rect_filled(rect, TAG_ROUNDING, BG_INPUT);
+    let rounding = Rounding::same(height * 0.5);
+    ui.painter().rect_filled(rect, rounding, BG_INPUT);
     ui.painter()
-        .rect_stroke(rect, TAG_ROUNDING, Stroke::new(1.0_f32, BORDER_ROW));
+        .rect_stroke(rect, rounding, Stroke::new(1.0_f32, BORDER_ROW));
     if clamped > 0.0 {
         let fill_w = (rect.width() * clamped).max(height);
         let fill_rect = egui::Rect::from_min_size(
             rect.min,
             Vec2::new(fill_w.min(rect.width()), rect.height()),
         );
-        ui.painter().rect_filled(fill_rect, TAG_ROUNDING, fill);
+        ui.painter().rect_filled(fill_rect, rounding, fill);
     }
 }

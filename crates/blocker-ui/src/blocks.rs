@@ -1,5 +1,5 @@
 use chrono::{DateTime, Local, Utc, Weekday};
-use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 use shared::schema::{
     normalize_domain, AllowedBrowser, BlockMode, BlockProfile, BlockRule, ExemptRenderer, LockType,
     ScheduleWindow, UnlockMethod, WebsiteRule,
@@ -58,17 +58,11 @@ impl DeadboltApp {
         let now = Utc::now();
         let existing_ids: Vec<String> = self.blocks().iter().map(|b| b.id.clone()).collect();
 
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                theme::section_header(
-                    ui,
-                    "BLOCK PROFILES",
-                    "Build reusable app and YouTube rules. Save drafts or start a lock when ready.",
-                );
-            });
+        ui.horizontal(|ui| {
+            theme::section_label(ui, "BLOCKS");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::vermilion_button(ui, "+ New Block").clicked() {
-                    let name = "Custom Focus Block".to_string();
+                    let name = "Focus Block".to_string();
                     let fresh = BlockProfile {
                         id: slugify_block_id(&name, &existing_ids),
                         name,
@@ -82,7 +76,7 @@ impl DeadboltApp {
                     self.selected_block_id = Some(fresh.id.clone());
                     self.editor = Some(BlockEditorState::from_profile(fresh, true, now));
                 }
-                ui.menu_button("Templates / Import ▾", |ui| {
+                ui.menu_button("Templates ▾", |ui| {
                     if ui.button("Hard No-Shorts (YouTube)").clicked() {
                         let mut tpl = starter_template_no_shorts();
                         tpl.id = slugify_block_id(&tpl.name, &existing_ids);
@@ -108,7 +102,7 @@ impl DeadboltApp {
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("Import from JSON...").clicked() {
+                    if ui.button("Import JSON...").clicked() {
                         ui.close_menu();
                         if let Some(path) = pick_open_json_path() {
                             match import_profile_from_file(&path) {
@@ -119,7 +113,7 @@ impl DeadboltApp {
                                     self.editor =
                                         Some(BlockEditorState::from_profile(imported, true, now));
                                     self.toast = Some((
-                                        "Imported profile draft — review and click Save or Start Lock.".into(),
+                                        "Imported profile draft.".into(),
                                         false,
                                     ));
                                 }
@@ -172,19 +166,15 @@ impl DeadboltApp {
     fn render_profiles_master_list(&mut self, ui: &mut egui::Ui, now: DateTime<Utc>) {
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            theme::section_header(
-                ui,
-                "PROFILES",
-                "Select a profile to edit its rules or lock state.",
-            );
-            ui.add_space(8.0);
+            theme::section_label(ui, "PROFILES");
+            ui.add_space(10.0);
 
             let blocks = self.blocks().to_vec();
             if blocks.is_empty() {
                 ui.label(
                     RichText::new("No saved profiles yet.")
                         .size(12.5)
-                        .color(TEXT_SECONDARY),
+                        .color(TEXT_MUTED),
                 );
             } else {
                 for block in &blocks {
@@ -260,22 +250,22 @@ impl DeadboltApp {
 
                     let r = resp.response.interact(egui::Sense::click());
                     let bar_rect = egui::Rect::from_min_max(
-                        egui::pos2(r.rect.left() + 3.0, r.rect.top() + 6.0),
-                        egui::pos2(r.rect.left() + 6.0, r.rect.bottom() - 6.0),
+                        egui::pos2(r.rect.left() + 4.0, r.rect.top() + 7.0),
+                        egui::pos2(r.rect.left() + 7.0, r.rect.bottom() - 7.0),
                     );
-                    ui.painter().rect_filled(bar_rect, Rounding::ZERO, accent);
+                    ui.painter().rect_filled(bar_rect, theme::PILL_ROUNDING, accent);
                     if r.hovered() && !selected {
                         ui.painter().rect_filled(
                             r.rect,
                             theme::CONTROL_ROUNDING,
-                            BG_HOVER.gamma_multiply(0.30),
+                            BG_HOVER.gamma_multiply(0.25),
                         );
                     }
                     if r.clicked() {
                         self.selected_block_id = Some(block.id.clone());
                         self.editor = Some(BlockEditorState::from_profile(block.clone(), false, now));
                     }
-                    ui.add_space(5.0);
+                    ui.add_space(6.0);
                 }
             }
         });
@@ -288,8 +278,8 @@ impl DeadboltApp {
             theme::panel_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Select a block profile on the left or click '+ New Block'.")
-                        .color(TEXT_SECONDARY),
+                    RichText::new("Select a block or click '+ New Block'.")
+                        .color(TEXT_MUTED),
                 );
             });
         }
@@ -318,13 +308,17 @@ impl DeadboltApp {
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                let title = if locked {
-                    "Locked Profile (Stricter Changes Only)"
-                } else if self.editor.as_ref().map(|e| e.is_new).unwrap_or(false) {
-                    "New Block Profile"
-                } else {
-                    "Edit Block Profile"
-                };
+                let ed_ref = self.editor.as_ref();
+                let title = ed_ref
+                    .map(|e| {
+                        let trimmed = e.profile.name.trim();
+                        if trimmed.is_empty() {
+                            "New Block".to_string()
+                        } else {
+                            trimmed.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "Block".to_string());
                 ui.label(
                     RichText::new(title)
                         .size(16.0)
@@ -332,9 +326,7 @@ impl DeadboltApp {
                         .color(TEXT_PRIMARY),
                 );
                 if locked {
-                    theme::status_tag(ui, "IMMUTABLE LOCK", ACCENT_CRIMSON);
-                } else {
-                    theme::status_tag(ui, "UNLOCKED", TEXT_SECONDARY);
+                    theme::status_tag(ui, "LOCKED", ACCENT_CRIMSON);
                 }
                 if unsaved {
                     theme::status_tag(ui, "UNSAVED", ACCENT_OCHRE);
@@ -366,11 +358,11 @@ impl DeadboltApp {
                     if let Some(ed) = &self.editor {
                         let ex_ref = existing.as_ref();
                         ui.menu_button("More ▾", |ui| {
-                            if ui.button("Test Rules (Dry-Run)").clicked() {
+                            if ui.button("Test Rules").clicked() {
                                 dry_run_profile = Some(ed.profile.clone());
                                 ui.close_menu();
                             }
-                            if ui.button("Duplicate Profile").clicked() {
+                            if ui.button("Duplicate").clicked() {
                                 duplicate_profile = Some(ed.profile.clone());
                                 ui.close_menu();
                             }
@@ -382,7 +374,7 @@ impl DeadboltApp {
                                 ui.separator();
                                 let can_del = UiImmutabilityGuards::can_delete_block(locked);
                                 if ui
-                                    .add_enabled(can_del, egui::Button::new("Delete Profile"))
+                                    .add_enabled(can_del, egui::Button::new("Delete"))
                                     .clicked()
                                 {
                                     delete_id = Some(ex.id.clone());
@@ -408,14 +400,8 @@ impl DeadboltApp {
                 if !locked && uses_browser && !self.has_verified_browser_heartbeat() {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Pre-flight check: No verified browser extension heartbeat is active. Open your browser with Deadbolt enabled before starting this lock.",
-                            )
-                            .size(12.0)
-                            .color(ACCENT_OCHRE),
-                        );
-                        if theme::secondary_small_button(ui, "Check Browsers", true).clicked() {
+                        theme::status_dot_pill(ui, "Browser extension not connected", ACCENT_OCHRE);
+                        if theme::secondary_small_button(ui, "Browsers", true).clicked() {
                             self.refresh_diagnostics();
                             self.active_view = NavView::Browsers;
                         }
@@ -429,7 +415,7 @@ impl DeadboltApp {
 
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Profile Name:").size(13.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new("Name").size(13.0).color(TEXT_SECONDARY));
                 let name_resp = theme::text_input(
                     ui,
                     egui::TextEdit::singleline(&mut ed.profile.name).desired_width(240.0),
@@ -442,35 +428,19 @@ impl DeadboltApp {
 
             ui.add_space(12.0);
 
-            // Clean horizontal underline sub-tabs with full-width 1px #2E2E2A divider
+            // Clean horizontal sub-tabs with vermilion indicator
             ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (EditorSubTab::Apps, "Apps"),
                     (EditorSubTab::Websites, "Websites"),
                     (EditorSubTab::YouTube, "YouTube"),
-                    (EditorSubTab::ScheduleAndTimer, "Lock Duration"),
-                    (EditorSubTab::Unlock, "How to Unlock"),
+                    (EditorSubTab::ScheduleAndTimer, "Schedule"),
+                    (EditorSubTab::Unlock, "Unlock"),
                 ] {
-                    let active = ed.sub_tab == tab;
-                    let col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
-                    let resp = ui.add(
-                        egui::Button::new(RichText::new(label).size(13.5).strong().color(col))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                    );
-                    if active {
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(resp.rect.left() + 4.0, resp.rect.bottom()),
-                                egui::pos2(resp.rect.right() - 4.0, resp.rect.bottom()),
-                            ],
-                            Stroke::new(2.0_f32, ACCENT_VERMILION),
-                        );
-                    }
-                    if resp.clicked() {
+                    if theme::sub_tab(ui, ed.sub_tab == tab, label).clicked() {
                         ed.sub_tab = tab;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                 }
             });
             theme::hairline_divider(ui);
@@ -534,20 +504,12 @@ impl DeadboltApp {
             return;
         };
 
-        theme::section_header(
-            ui,
-            "APPS TO BLOCK",
-            "Checked apps and custom executables are terminated immediately while this lock is active.",
-        );
-        ui.add_space(8.0);
-
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Search:").size(13.0).color(TEXT_SECONDARY));
             theme::text_input(
                 ui,
                 egui::TextEdit::singleline(&mut self.app_search)
                     .desired_width(220.0)
-                    .hint_text("Filter installed or running apps..."),
+                    .hint_text("Search apps..."),
             );
             ui.checkbox(&mut self.apps_running_only, "Running only");
             if theme::secondary_button(ui, "Rescan").clicked() {
@@ -563,16 +525,17 @@ impl DeadboltApp {
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let query = self.app_search.trim().to_ascii_lowercase();
         theme::row_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             egui::ScrollArea::vertical()
                 .id_salt("editor_apps_picker")
-                .max_height(155.0)
+                .max_height(175.0)
                 .show(ui, |ui| {
                     for app in &self.discovered_apps {
-                        if self.apps_running_only && !app.source.contains("Running") {
+                        let is_running = app.source.contains("Running");
+                        if self.apps_running_only && !is_running {
                             continue;
                         }
                         if !query.is_empty()
@@ -593,39 +556,53 @@ impl DeadboltApp {
                             &app.exe,
                         );
                         let enabled = !checked || can_uncheck;
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::Checkbox::new(
-                                    &mut checked,
-                                    format!("{} ({}) — {}", app.display_name, app.exe, app.source),
-                                ),
-                            )
-                            .changed()
-                        {
-                            if checked {
-                                ed.profile.rule.blocked_exes.push(app.exe.clone());
-                            } else if can_uncheck {
-                                ed.profile
-                                    .rule
-                                    .blocked_exes
-                                    .retain(|e| !e.eq_ignore_ascii_case(&app.exe));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Checkbox::new(&mut checked, &app.display_name),
+                                )
+                                .changed()
+                            {
+                                if checked {
+                                    ed.profile.rule.blocked_exes.push(app.exe.clone());
+                                } else if can_uncheck {
+                                    ed.profile
+                                        .rule
+                                        .blocked_exes
+                                        .retain(|e| !e.eq_ignore_ascii_case(&app.exe));
+                                }
                             }
-                        }
+                            ui.label(
+                                RichText::new(&app.exe)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            if is_running {
+                                theme::status_tag(ui, "RUNNING", ACCENT_SAGE);
+                            }
+                        });
                     }
                 });
         });
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Custom .exe:").size(13.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new("Custom app").size(12.5).color(TEXT_SECONDARY));
             theme::text_input(
                 ui,
                 egui::TextEdit::singleline(&mut self.custom_exe_input)
                     .desired_width(200.0)
-                    .hint_text("e.g. discord.exe"),
+                    .hint_text("discord.exe"),
             );
-            if theme::secondary_button(ui, "Add App").clicked() {
+            if theme::secondary_button_enabled(
+                ui,
+                !self.custom_exe_input.trim().is_empty(),
+                "Add",
+            )
+            .clicked()
+            {
                 let exe = self.custom_exe_input.trim().to_string();
                 if !exe.is_empty()
                     && !ed
@@ -658,7 +635,7 @@ impl DeadboltApp {
         if !custom_exes.is_empty() {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Custom/Preset:").size(12.0).color(TEXT_MUTED));
+                ui.label(RichText::new("Added:").size(12.0).color(TEXT_MUTED));
                 for exe in custom_exes {
                     let can_rm = UiImmutabilityGuards::can_remove_blocked_exe(
                         locked,
@@ -733,21 +710,15 @@ impl DeadboltApp {
             return;
         };
 
-        theme::section_header(
-            ui,
-            "WEBSITE BLOCKING",
-            "Block distracting websites across browsers or restrict browsing to an explicit allowlist.",
-        );
-        ui.add_space(8.0);
-
         let mut web_enabled = ed.profile.rule.websites.is_some();
         let can_disable_web = UiImmutabilityGuards::can_disable_websites(locked, existing_rule);
-        if ui
-            .add_enabled(
-                !web_enabled || can_disable_web,
-                egui::Checkbox::new(&mut web_enabled, "Enable Website Blocking"),
-            )
-            .changed()
+        if theme::toggle_switch_enabled(
+            ui,
+            !web_enabled || can_disable_web,
+            &mut web_enabled,
+            "Website blocking",
+        )
+        .changed()
         {
             if web_enabled {
                 ed.profile.rule.websites = Some(WebsiteRule {
@@ -763,19 +734,9 @@ impl DeadboltApp {
             return;
         };
 
-        ui.add_space(10.0);
-        theme::hairline_divider(ui);
-        ui.add_space(10.0);
-
-        theme::section_header(
-            ui,
-            "FILTER RULES",
-            "Choose whether listed domains are blocked or are the only websites allowed.",
-        );
-        ui.add_space(8.0);
-
+        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Website Mode:").size(13.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new("Mode").size(12.5).color(TEXT_SECONDARY));
             let can_allow = UiImmutabilityGuards::can_change_website_mode(
                 locked,
                 existing_rule,
@@ -789,41 +750,30 @@ impl DeadboltApp {
             theme::segmented_track(ui, |ui| {
                 if theme::segmented_option(
                     ui,
-                    can_allow,
-                    web.mode == BlockMode::Allowlist,
-                    "Only allow listed websites",
-                )
-                .clicked()
-                {
-                    web.mode = BlockMode::Allowlist;
-                }
-                if theme::segmented_option(
-                    ui,
                     can_block,
                     web.mode == BlockMode::Blocklist,
-                    "Block listed websites",
+                    "Block listed",
                 )
                 .clicked()
                 {
                     web.mode = BlockMode::Blocklist;
                 }
+                if theme::segmented_option(
+                    ui,
+                    can_allow,
+                    web.mode == BlockMode::Allowlist,
+                    "Allow only listed",
+                )
+                .clicked()
+                {
+                    web.mode = BlockMode::Allowlist;
+                }
             });
         });
 
         ui.add_space(12.0);
-        theme::hairline_divider(ui);
-        ui.add_space(12.0);
-
-        let dom_subtitle = match web.mode {
-            BlockMode::Allowlist => {
-                "Only these domains (and their subdomains) can be visited while locked."
-            }
-            BlockMode::Blocklist => {
-                "These domains (and their subdomains) are blocked. Separate multiple with commas."
-            }
-        };
-        theme::section_header(ui, "DOMAINS", dom_subtitle);
-        ui.add_space(8.0);
+        theme::section_label(ui, "DOMAINS");
+        ui.add_space(6.0);
 
         let can_add_dom = UiImmutabilityGuards::can_add_website_domain(locked, existing_rule);
         let mut add_err: Option<String> = None;
@@ -833,17 +783,17 @@ impl DeadboltApp {
                 can_add_dom,
                 egui::TextEdit::singleline(&mut self.website_input)
                     .desired_width(280.0)
-                    .hint_text("e.g. reddit.com, x.com, twitch.tv"),
+                    .hint_text("reddit.com, x.com, twitch.tv"),
             );
             let submitted = edit_resp.lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
                 && !self.website_input.trim().is_empty();
-            let clicked = ui
-                .add_enabled(
-                    can_add_dom && !self.website_input.trim().is_empty(),
-                    egui::Button::new("Add Site"),
-                )
-                .clicked();
+            let clicked = theme::secondary_button_enabled(
+                ui,
+                can_add_dom && !self.website_input.trim().is_empty(),
+                "Add",
+            )
+            .clicked();
             if submitted || clicked {
                 let mut added_any = false;
                 let mut bad_tokens = Vec::new();
@@ -868,7 +818,7 @@ impl DeadboltApp {
                         self.website_input = bad_tokens.join(", ");
                     }
                     add_err = Some(format!(
-                        "Invalid domain(s): {} (expected e.g. reddit.com)",
+                        "Invalid domain(s): {}",
                         bad_tokens.join(", ")
                     ));
                 }
@@ -895,7 +845,7 @@ impl DeadboltApp {
             theme::row_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("No website domains added yet.")
+                    RichText::new("No domains added.")
                         .size(12.5)
                         .color(TEXT_MUTED),
                 );
@@ -911,17 +861,16 @@ impl DeadboltApp {
                             RichText::new(dom)
                                 .monospace()
                                 .size(13.0)
-                                .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::secondary_small_button(ui, "Remove", can_rm).clicked() {
+                            if theme::icon_close_button_enabled(ui, can_rm, "Remove").clicked() {
                                 rm_dom = Some(dom.clone());
                             }
                         });
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(5.0);
             }
         }
         if let Some(rm) = rm_dom {
@@ -939,22 +888,16 @@ impl DeadboltApp {
             return;
         };
 
-        theme::section_header(
-            ui,
-            "YOUTUBE FILTERING",
-            "Block Shorts, home feeds, or restrict YouTube to approved educational channels.",
-        );
-        ui.add_space(8.0);
-
         let mut yt_enabled = ed.profile.rule.youtube.is_some();
         let can_disable_yt =
             !locked || existing_rule.and_then(|r| r.youtube.as_ref()).is_none();
-        if ui
-            .add_enabled(
-                !yt_enabled || can_disable_yt,
-                egui::Checkbox::new(&mut yt_enabled, "Enable YouTube Filtering"),
-            )
-            .changed()
+        if theme::toggle_switch_enabled(
+            ui,
+            !yt_enabled || can_disable_yt,
+            &mut yt_enabled,
+            "YouTube filtering",
+        )
+        .changed()
         {
             if yt_enabled {
                 ed.profile.rule.youtube = Some(default_yt_rule());
@@ -968,19 +911,9 @@ impl DeadboltApp {
         };
         let prev_yt = existing_rule.and_then(|r| r.youtube.as_ref());
 
-        ui.add_space(10.0);
-        theme::hairline_divider(ui);
-        ui.add_space(10.0);
-
-        theme::section_header(
-            ui,
-            "FILTER RULES",
-            "Choose whether listed channels are the only ones allowed or the ones to block.",
-        );
-        ui.add_space(8.0);
-
+        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Channel Mode:").size(13.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new("Channels").size(12.5).color(TEXT_SECONDARY));
             let can_allow =
                 UiImmutabilityGuards::can_change_yt_mode(locked, existing_rule, BlockMode::Allowlist);
             let can_block =
@@ -990,7 +923,7 @@ impl DeadboltApp {
                     ui,
                     can_allow,
                     yt.mode == BlockMode::Allowlist,
-                    "Only allow listed channels",
+                    "Allow only listed",
                 )
                 .clicked()
                 {
@@ -1000,7 +933,7 @@ impl DeadboltApp {
                     ui,
                     can_block,
                     yt.mode == BlockMode::Blocklist,
-                    "Block listed channels",
+                    "Block listed",
                 )
                 .clicked()
                 {
@@ -1009,7 +942,7 @@ impl DeadboltApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             for (label, flag_mut, was_on) in [
                 (
@@ -1018,7 +951,7 @@ impl DeadboltApp {
                     prev_yt.map(|p| p.block_shorts).unwrap_or(false),
                 ),
                 (
-                    "Block Home Feed",
+                    "Block Home",
                     &mut yt.block_home_feed,
                     prev_yt.map(|p| p.block_home_feed).unwrap_or(false),
                 ),
@@ -1045,19 +978,8 @@ impl DeadboltApp {
         });
 
         ui.add_space(12.0);
-        theme::hairline_divider(ui);
-        ui.add_space(12.0);
-
-        let ch_subtitle = match yt.mode {
-            BlockMode::Allowlist => {
-                "Only videos from these channels will play. Paste a URL, @handle, or UC... ID."
-            }
-            BlockMode::Blocklist => {
-                "Videos from these channels will be blocked. Paste a URL, @handle, or UC... ID."
-            }
-        };
-        theme::section_header(ui, "CHANNELS", ch_subtitle);
-        ui.add_space(8.0);
+        theme::section_label(ui, "CHANNELS");
+        ui.add_space(6.0);
 
         let can_add_ch = UiImmutabilityGuards::can_add_yt_channel(locked, existing_rule);
         let mut do_resolve = false;
@@ -1067,18 +989,19 @@ impl DeadboltApp {
                 can_add_ch,
                 egui::TextEdit::singleline(&mut self.yt_input)
                     .desired_width(280.0)
-                    .hint_text("https://youtube.com/@channel or UC..."),
+                    .hint_text("@handle, YouTube URL, or UC... ID"),
             );
-            if ui
-                .add_enabled(
-                    can_add_ch && !self.yt_resolving && !self.yt_input.trim().is_empty(),
-                    egui::Button::new(if self.yt_resolving {
-                        "Resolving..."
-                    } else {
-                        "Resolve & Add"
-                    }),
-                )
-                .clicked()
+            let btn_lbl = if self.yt_resolving {
+                "Resolving..."
+            } else {
+                "Add"
+            };
+            if theme::secondary_button_enabled(
+                ui,
+                can_add_ch && !self.yt_resolving && !self.yt_input.trim().is_empty(),
+                btn_lbl,
+            )
+            .clicked()
             {
                 do_resolve = true;
             }
@@ -1098,7 +1021,7 @@ impl DeadboltApp {
             theme::row_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("No channels added yet.")
+                    RichText::new("No channels added.")
                         .size(12.5)
                         .color(TEXT_MUTED),
                 );
@@ -1125,18 +1048,18 @@ impl DeadboltApp {
                             ui.label(
                                 RichText::new(ch)
                                     .monospace()
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(TEXT_MUTED),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::secondary_small_button(ui, "Remove", can_rm).clicked() {
+                            if theme::icon_close_button_enabled(ui, can_rm, "Remove").clicked() {
                                 rm_ch = Some(ch.clone());
                             }
                         });
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(5.0);
             }
         }
 
@@ -1160,13 +1083,6 @@ impl DeadboltApp {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
-
-        theme::section_header(
-            ui,
-            "LOCK DURATION",
-            "Pick whether this lock runs for a fixed countdown, weekly schedule, daily cap, or work/break cycle.",
-        );
-        ui.add_space(8.0);
 
         let curr_lt = existing_block.map(|b| &b.lock_type);
         theme::segmented_track(ui, |ui| {
@@ -1216,19 +1132,11 @@ impl DeadboltApp {
         });
 
         ui.add_space(12.0);
-        theme::hairline_divider(ui);
-        ui.add_space(12.0);
 
         match &mut ed.profile.lock_type {
             LockType::Timer {
                 remaining_monotonic_secs,
             } => {
-                theme::section_header(
-                    ui,
-                    "COUNTDOWN DURATION",
-                    "Stays locked for this monotonic duration regardless of system clock changes.",
-                );
-                ui.add_space(8.0);
                 theme::segmented_track(ui, |ui| {
                     for (label, mins) in [
                         ("15m", 15u64),
@@ -1248,11 +1156,11 @@ impl DeadboltApp {
                         }
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Hours:");
+                    ui.label(RichText::new("Hours").color(TEXT_SECONDARY));
                     ui.add(egui::DragValue::new(&mut ed.timer_hours).range(0..=87_600));
-                    ui.label("Minutes:");
+                    ui.label(RichText::new("Minutes").color(TEXT_SECONDARY));
                     ui.add(egui::DragValue::new(&mut ed.timer_mins).range(0..=59));
                     let next_secs = (ed.timer_hours * 3600 + ed.timer_mins * 60).max(60);
                     if !locked || next_secs >= *remaining_monotonic_secs {
@@ -1270,11 +1178,7 @@ impl DeadboltApp {
                 let local_tz_label =
                     format!("UTC{offset_sign}{:02}:{:02}", abs_m / 60, abs_m % 60);
 
-                theme::section_header(
-                    ui,
-                    &format!("SCHEDULED WINDOWS (LOCAL TIME · {local_tz_label})"),
-                    "Enforces blocking during these recurring daily time windows until the lock end date.",
-                );
+                theme::section_label(ui, &format!("WINDOWS ({local_tz_label})"));
                 ui.add_space(8.0);
                 let mut rm_idx = None;
                 for (i, win) in windows.iter().enumerate() {
@@ -1322,10 +1226,10 @@ impl DeadboltApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if theme::secondary_small_button(
+                                    if theme::icon_close_button_enabled(
                                         ui,
-                                        "Remove",
                                         UiImmutabilityGuards::can_remove_schedule_window(locked),
+                                        "Remove",
                                     )
                                     .clicked()
                                     {
@@ -1361,21 +1265,18 @@ impl DeadboltApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Start:");
+                    ui.label(RichText::new("Start").color(TEXT_SECONDARY));
                     theme::text_input(
                         ui,
                         egui::TextEdit::singleline(&mut ed.new_win_start).desired_width(64.0),
                     );
-                    ui.label("End:");
+                    ui.label(RichText::new("End").color(TEXT_SECONDARY));
                     theme::text_input(
                         ui,
                         egui::TextEdit::singleline(&mut ed.new_win_end).desired_width(64.0),
                     );
                     let valid = validate_hhmm(&ed.new_win_start) && validate_hhmm(&ed.new_win_end);
-                    if ui
-                        .add_enabled(valid, egui::Button::new("Add Window"))
-                        .clicked()
-                    {
+                    if theme::secondary_button_enabled(ui, valid, "Add Window").clicked() {
                         let days: Vec<Weekday> = weekdays
                             .iter()
                             .zip(ed.new_win_days.iter())
@@ -1391,7 +1292,7 @@ impl DeadboltApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Lock End (from now):");
+                    ui.label(RichText::new("Lock end").color(TEXT_SECONDARY));
                     let d_resp = ui.add(egui::DragValue::new(&mut ed.sched_days).range(0..=3650));
                     ui.label("days");
                     let h_resp = ui.add(egui::DragValue::new(&mut ed.sched_hours).range(0..=23));
@@ -1406,7 +1307,7 @@ impl DeadboltApp {
                     }
                     let local_end = lock_end_utc.with_timezone(&Local);
                     ui.label(
-                        RichText::new(format!("Ends: {}", local_end.format("%Y-%m-%d %H:%M")))
+                        RichText::new(format!("Ends {}", local_end.format("%Y-%m-%d %H:%M")))
                             .monospace()
                             .size(11.5)
                             .color(TEXT_MUTED),
@@ -1418,12 +1319,6 @@ impl DeadboltApp {
                 used_today_secs,
                 ..
             } => {
-                theme::section_header(
-                    ui,
-                    "DAILY TIME BUDGET",
-                    "Allows usage up to this daily limit, then blocks until the next day.",
-                );
-                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     theme::segmented_track(ui, |ui| {
                         for mins in [15u64, 30, 60, 120] {
@@ -1446,14 +1341,14 @@ impl DeadboltApp {
                             }
                         }
                     });
-                    ui.label("Custom (min):");
+                    ui.label(RichText::new("Custom (min)").color(TEXT_SECONDARY));
                     ui.add(egui::DragValue::new(&mut ed.allowance_mins).range(1..=720));
                     let cand = ed.allowance_mins * 60;
                     if UiImmutabilityGuards::can_relax_allowance(locked, *daily_budget_secs, cand) {
                         *daily_budget_secs = cand;
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 let frac = (*used_today_secs as f32) / ((*daily_budget_secs).max(1) as f32);
                 ui.label(
                     RichText::new(format!(
@@ -1461,8 +1356,11 @@ impl DeadboltApp {
                         format_hms(*used_today_secs),
                         format_hms(*daily_budget_secs)
                     ))
-                    .monospace(),
+                    .monospace()
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
                 );
+                ui.add_space(4.0);
                 theme::progress_bar(ui, frac, ACCENT_OCHRE, 6.0);
             }
             LockType::Routine {
@@ -1472,24 +1370,18 @@ impl DeadboltApp {
                 phase_remaining_secs,
                 in_break,
             } => {
-                theme::section_header(
-                    ui,
-                    "WORK / BREAK ROUTINE",
-                    "Alternates focused work blocks with short unlocked breaks for N cycles.",
-                );
-                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Work (min):");
+                    ui.label(RichText::new("Work (min)").color(TEXT_SECONDARY));
                     ui.add_enabled(
                         !locked,
                         egui::DragValue::new(&mut ed.routine_work_mins).range(1..=180),
                     );
-                    ui.label("Break (min):");
+                    ui.label(RichText::new("Break (min)").color(TEXT_SECONDARY));
                     ui.add_enabled(
                         !locked,
                         egui::DragValue::new(&mut ed.routine_break_mins).range(0..=60),
                     );
-                    ui.label("Cycles:");
+                    ui.label(RichText::new("Cycles").color(TEXT_SECONDARY));
                     ui.add_enabled(
                         !locked,
                         egui::DragValue::new(&mut ed.routine_cycles).range(1..=20),
@@ -1502,8 +1394,8 @@ impl DeadboltApp {
                     *in_break = false;
                     *phase_remaining_secs = *work_secs;
                 } else {
-                    ui.add_space(8.0);
-                    let phase_lbl = if *in_break { "BREAK PHASE" } else { "WORK PHASE" };
+                    ui.add_space(10.0);
+                    let phase_lbl = if *in_break { "BREAK" } else { "WORK" };
                     let phase_col = if *in_break {
                         ACCENT_SAGE
                     } else {
@@ -1515,7 +1407,7 @@ impl DeadboltApp {
                         theme::status_tag(ui, phase_lbl, phase_col);
                         ui.label(
                             RichText::new(format!(
-                                "{} remaining · {} cycle(s) left",
+                                "{} · {} cycles left",
                                 format_hms(*phase_remaining_secs),
                                 *remaining_cycles
                             ))
@@ -1527,20 +1419,20 @@ impl DeadboltApp {
                     ui.add_space(4.0);
                     theme::progress_bar(ui, frac, phase_col, 6.0);
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     for c in 0..(*remaining_cycles).min(8) {
                         let work_w = (ed.routine_work_mins as f32).clamp(16.0, 44.0);
                         let (r1, _) =
                             ui.allocate_exact_size(Vec2::new(work_w, 8.0), egui::Sense::hover());
                         ui.painter()
-                            .rect_filled(r1, theme::TAG_ROUNDING, ACCENT_VERMILION);
+                            .rect_filled(r1, theme::PILL_ROUNDING, ACCENT_VERMILION);
                         if ed.routine_break_mins > 0 && c + 1 < *remaining_cycles {
                             let brk_w = (ed.routine_break_mins as f32).clamp(8.0, 24.0);
                             let (r2, _) =
                                 ui.allocate_exact_size(Vec2::new(brk_w, 8.0), egui::Sense::hover());
                             ui.painter()
-                                .rect_filled(r2, theme::TAG_ROUNDING, ACCENT_SAGE);
+                                .rect_filled(r2, theme::PILL_ROUNDING, ACCENT_SAGE);
                         }
                     }
                 });
@@ -1559,29 +1451,22 @@ impl DeadboltApp {
         };
         let curr_um = existing_block.map(|b| &b.unlock_method);
 
-        theme::section_header(
-            ui,
-            "HOW TO UNLOCK",
-            "Choose the requirement needed to end this lock before its timer completes.",
-        );
-        ui.add_space(8.0);
-
         let options = [
             (
                 "Unbreakable",
-                "Cannot be unlocked early under any circumstance until expiry.",
+                "Locked until the timer completes.",
                 UnlockMethod::Unbreakable,
                 ACCENT_CRIMSON,
             ),
             (
                 "Random Text",
-                "Requires typing a single-use server string with paste disabled.",
+                "Type a generated string (paste disabled).",
                 UnlockMethod::RandomText { char_count: 30 },
                 ACCENT_VERMILION,
             ),
             (
                 "Passcode",
-                "Salted SHA-256 passcode check with 3-second failure backoff.",
+                "Require a passcode to unlock early.",
                 UnlockMethod::Passcode {
                     salt_hex: String::new(),
                     hash_hex: String::new(),
@@ -1590,7 +1475,7 @@ impl DeadboltApp {
             ),
             (
                 "Cooldown",
-                "Server-enforced monotonic wait timer before unlock confirms.",
+                "Wait through a countdown before unlocking.",
                 UnlockMethod::Cooldown { wait_secs: 300 },
                 ACCENT_OCHRE,
             ),
@@ -1703,11 +1588,7 @@ fn render_window_titles_card(
 ) {
     theme::row_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        theme::section_header(
-            ui,
-            "BLOCKED WINDOW TITLES",
-            "Close any window whose title bar matches one of these keywords.",
-        );
+        theme::section_label(ui, "WINDOW TITLES");
         ui.add_space(6.0);
         let mut rm_idx = None;
         for (i, title) in ed.profile.rule.blocked_window_titles.iter().enumerate() {
@@ -1716,7 +1597,7 @@ fn render_window_titles_card(
                 let can_rm =
                     UiImmutabilityGuards::can_remove_window_title(locked, existing_rule, title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::secondary_small_button(ui, "Remove", can_rm).clicked() {
+                    if theme::icon_close_button_enabled(ui, can_rm, "Remove").clicked() {
                         rm_idx = Some(i);
                     }
                 });
@@ -1733,7 +1614,13 @@ fn render_window_titles_card(
                     .desired_width(160.0)
                     .hint_text("e.g. Reddit"),
             );
-            if theme::secondary_button(ui, "Add").clicked() {
+            if theme::secondary_button_enabled(
+                ui,
+                !custom_title_input.trim().is_empty(),
+                "Add",
+            )
+            .clicked()
+            {
                 let t = custom_title_input.trim().to_string();
                 if !t.is_empty() {
                     ed.profile.rule.blocked_window_titles.push(t);
@@ -1754,11 +1641,7 @@ fn render_allowed_browsers_card(
 ) {
     theme::row_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        theme::section_header(
-            ui,
-            "ALLOWED BROWSERS & EXEMPTIONS",
-            "Only checked browsers may stay open when a YouTube or browser lock is active.",
-        );
+        theme::section_label(ui, "ALLOWED BROWSERS");
         ui.add_space(6.0);
         for b in installed_browsers {
             let mut allowed = ed
@@ -1772,7 +1655,7 @@ fn render_allowed_browsers_card(
             if ui
                 .add_enabled(
                     allowed || can_add,
-                    egui::Checkbox::new(&mut allowed, format!("{} ({})", b.display_name, b.exe)),
+                    egui::Checkbox::new(&mut allowed, &b.display_name),
                 )
                 .changed()
             {
@@ -1790,27 +1673,26 @@ fn render_allowed_browsers_card(
                 }
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         theme::hairline_divider(ui);
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let was_pip = existing_rule.map(|r| r.block_pip).unwrap_or(false);
         let can_toggle_pip = UiImmutabilityGuards::can_toggle_block_pip(
             locked,
             was_pip,
             !ed.profile.rule.block_pip,
         );
-        ui.add_enabled(
+        theme::toggle_switch_enabled(
+            ui,
             !ed.profile.rule.block_pip || can_toggle_pip,
-            egui::Checkbox::new(
-                &mut ed.profile.rule.block_pip,
-                "Block Picture-in-Picture (PiP) windows",
-            ),
+            &mut ed.profile.rule.block_pip,
+            "Block Picture-in-Picture",
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         theme::hairline_divider(ui);
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(
-            RichText::new("Exempt helper apps (never closed by renderer heuristic):")
+            RichText::new("Exempt helper apps")
                 .size(11.5)
                 .color(TEXT_SECONDARY),
         );
@@ -1819,7 +1701,7 @@ fn render_allowed_browsers_card(
             ui.horizontal(|ui| {
                 ui.label(&ex.exe);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::secondary_small_button(ui, "Remove", true).clicked() {
+                    if theme::icon_close_button(ui, "Remove").clicked() {
                         rm_ex = Some(i);
                     }
                 });
@@ -1833,13 +1715,12 @@ fn render_allowed_browsers_card(
                 ui,
                 egui::TextEdit::singleline(custom_exempt_input)
                     .desired_width(140.0)
-                    .hint_text("e.g. Code.exe"),
+                    .hint_text("Code.exe"),
             );
             let exe = custom_exempt_input.trim().to_string();
             let can_add_ex =
                 UiImmutabilityGuards::can_add_exempt_renderer(locked, existing_rule, &exe);
-            if ui
-                .add_enabled(can_add_ex && !exe.is_empty(), egui::Button::new("Exempt"))
+            if theme::secondary_button_enabled(ui, can_add_ex && !exe.is_empty(), "Exempt")
                 .clicked()
             {
                 ed.profile.rule.exempt_renderer_exes.push(ExemptRenderer {

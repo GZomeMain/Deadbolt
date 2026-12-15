@@ -10,16 +10,10 @@ use crate::theme::{
 
 impl DeadboltApp {
     pub(crate) fn render_browsers_view(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                theme::section_header(
-                    ui,
-                    "BROWSERS",
-                    "See which installed browsers are connected to Deadbolt.",
-                );
-            });
+        ui.horizontal(|ui| {
+            theme::section_label(ui, "BROWSERS");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::secondary_button(ui, "Refresh").clicked() {
+                if theme::secondary_small_button(ui, "Refresh", true).clicked() {
                     self.refresh_diagnostics();
                 }
             });
@@ -30,14 +24,14 @@ impl DeadboltApp {
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             egui::CollapsingHeader::new(
-                RichText::new("Extension Setup & Folder Paths")
+                RichText::new("Extension Setup")
                     .size(13.5)
                     .strong()
                     .color(TEXT_PRIMARY),
             )
             .default_open(false)
             .show(ui, |ui| {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if let Some(ext_dir) = self.diagnostics.extension_dir.clone() {
                         if theme::secondary_button(ui, "Open Extension Folder").clicked() {
@@ -47,33 +41,25 @@ impl DeadboltApp {
                         }
                     }
                     if let Some(chr_dir) = self.diagnostics.chromium_ext_dir.clone() {
-                        if theme::secondary_button(ui, "Copy Chromium Ext Path").clicked() {
+                        if theme::secondary_button(ui, "Copy Chromium Path").clicked() {
                             ui.ctx().copy_text(chr_dir.display().to_string());
                             self.toast = Some((
-                                format!("Copied Chromium extension path: {}", chr_dir.display()),
+                                format!("Copied: {}", chr_dir.display()),
                                 false,
                             ));
                         }
-                        ui.label(
-                            RichText::new(chr_dir.display().to_string())
-                                .monospace()
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
                     } else {
                         ui.label(
-                            RichText::new(
-                                "Extension bundle folder not found beside executable.",
-                            )
-                            .size(12.0)
-                            .color(ACCENT_OCHRE),
+                            RichText::new("Extension bundle not found beside executable.")
+                                .size(12.0)
+                                .color(ACCENT_OCHRE),
                         );
                     }
                 });
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Chromium (Chrome, Edge, Brave): open chrome://extensions, enable Developer Mode, click 'Load unpacked' and select the copied folder.  Zen/Firefox: Deadbolt installer deploys deadbolt.xpi automatically.",
+                        "Chromium: open chrome://extensions, enable Developer Mode, click 'Load unpacked' and select the copied folder.  Zen/Firefox: deployed automatically by the installer.",
                     )
                     .size(11.5)
                     .color(TEXT_SECONDARY),
@@ -124,7 +110,7 @@ impl DeadboltApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(&browser.display_name)
-                                    .size(15.0)
+                                    .size(14.5)
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             );
@@ -135,77 +121,62 @@ impl DeadboltApp {
                                         theme::status_tag(ui, "CONNECTED", ACCENT_SAGE);
                                     } else if connected {
                                         theme::status_tag(ui, "CONNECTING", ACCENT_OCHRE);
-                                    } else {
-                                        theme::status_tag(ui, "NOT RUNNING", TEXT_MUTED);
-                                    }
-                                    if let Some(chk) = nmh_check {
-                                        if chk.registry_found && chk.manifest_exists {
-                                            theme::status_tag(ui, "HOST OK", ACCENT_SAGE);
-                                        } else if chk.registry_found {
-                                            theme::status_tag(ui, "HOST BROKEN", ACCENT_OCHRE);
-                                        } else if is_installed {
+                                    } else if let Some(chk) = nmh_check {
+                                        if is_installed && !chk.registry_found {
                                             theme::status_tag(ui, "HOST MISSING", ACCENT_CRIMSON);
+                                        } else if chk.registry_found && !chk.manifest_exists {
+                                            theme::status_tag(ui, "HOST BROKEN", ACCENT_OCHRE);
+                                        } else {
+                                            theme::status_tag(ui, "IDLE", TEXT_MUTED);
                                         }
+                                    } else {
+                                        theme::status_tag(ui, "IDLE", TEXT_MUTED);
                                     }
                                 },
                             );
                         });
                         ui.label(
-                            RichText::new(format!(
-                                "{} · {:?}{}",
-                                browser.exe,
-                                browser.engine,
-                                if is_installed { " · installed" } else { "" }
-                            ))
+                            RichText::new(if is_installed {
+                                format!("{} · Installed", browser.exe)
+                            } else {
+                                browser.exe.clone()
+                            })
                             .monospace()
                             .size(11.5)
                             .color(TEXT_SECONDARY),
                         );
                         ui.add_space(8.0);
                         if let Some(hb) = matching.first() {
+                            let age_txt = hb
+                                .last_pong_age_secs
+                                .map(|s| format!("Active · {s}s ago"))
+                                .unwrap_or_else(|| "Connecting...".into());
                             ui.label(
-                                RichText::new(format!(
-                                    "pid {}   pong {}",
-                                    hb.root_pid,
-                                    hb.last_pong_age_secs
-                                        .map(|s| format!("{s}s ago"))
-                                        .unwrap_or_else(|| "pending".into())
-                                ))
-                                .monospace()
-                                .size(12.0)
-                                .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "ext {}",
-                                    hb.ext_id.as_deref().unwrap_or("-")
-                                ))
-                                .monospace()
-                                .size(11.0)
-                                .color(TEXT_MUTED),
+                                RichText::new(age_txt)
+                                    .size(12.0)
+                                    .color(ACCENT_SAGE),
                             );
                         } else {
-                            let hint = match nmh_check {
-                                Some(chk) if !chk.registry_found && is_installed => {
-                                    "NMH registry key not found — run Deadbolt installer."
-                                }
-                                Some(chk) if chk.registry_found && !chk.manifest_exists => {
-                                    "NMH manifest file missing on disk."
-                                }
-                                _ if is_installed => {
-                                    "Installed — open browser with Deadbolt extension active."
-                                }
-                                _ => "No active heartbeat session.",
+                            let (hint, col) = match nmh_check {
+                                Some(chk) if !chk.registry_found && is_installed => (
+                                    "Native host not registered — run installer.",
+                                    ACCENT_CRIMSON,
+                                ),
+                                Some(chk) if chk.registry_found && !chk.manifest_exists => (
+                                    "Native host manifest missing.",
+                                    ACCENT_OCHRE,
+                                ),
+                                _ if is_installed => (
+                                    "Open browser with Deadbolt extension.",
+                                    TEXT_MUTED,
+                                ),
+                                _ => ("Not installed", TEXT_MUTED),
                             };
-                            ui.label(RichText::new(hint).size(12.0).color(TEXT_MUTED));
-                        }
-                        if let Some(path) = nmh_check.and_then(|c| c.manifest_path.as_deref()) {
-                            ui.label(
-                                RichText::new(path)
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(TEXT_MUTED),
-                            );
+                            let lbl = ui.label(RichText::new(hint).size(12.0).color(col));
+                            if let Some(path) = nmh_check.and_then(|c| c.manifest_path.as_deref())
+                            {
+                                lbl.on_hover_text(format!("Manifest: {path}"));
+                            }
                         }
                     });
                 }

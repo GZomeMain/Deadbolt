@@ -172,11 +172,7 @@ impl DeadboltApp {
             self.ipc.send(IpcCommand::FetchActivityLog(150));
         }
 
-        theme::section_header(
-            ui,
-            "ACTIVITY",
-            "See what Deadbolt has blocked recently and check whether your protection is running.",
-        );
+        theme::section_label(ui, "ACTIVITY");
         ui.add_space(10.0);
 
         let total_entries = self.activity_log.len();
@@ -201,15 +197,10 @@ impl DeadboltApp {
             theme::panel_frame().show(&mut cols[3], |ui| {
                 ui.set_min_width(ui.available_width());
                 theme::section_label(ui, "PROTECTION");
+                ui.add_space(6.0);
+                theme::status_dot_pill(ui, &format!("Service: {svc_lbl}"), svc_col);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Service:").size(12.0).color(TEXT_SECONDARY));
-                    theme::status_tag(ui, svc_lbl, svc_col);
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Guard:").size(12.0).color(TEXT_SECONDARY));
-                    theme::status_tag(ui, wd_lbl, wd_col);
-                });
+                theme::status_dot_pill(ui, &format!("Guard: {wd_lbl}"), wd_col);
             });
         });
 
@@ -218,16 +209,10 @@ impl DeadboltApp {
         // Recent Blocked Activity (Primary section)
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    theme::section_header(
-                        ui,
-                        "RECENT BLOCKED ACTIVITY",
-                        "Apps and windows closed while a lock was active.",
-                    );
-                });
+            ui.horizontal(|ui| {
+                theme::section_label(ui, "RECENT ACTIVITY");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::secondary_button(ui, "Refresh").clicked() {
+                    if theme::secondary_small_button(ui, "Refresh", true).clicked() {
                         self.activity_last_fetch = std::time::Instant::now();
                         self.ipc.send(IpcCommand::FetchActivityLog(150));
                         self.refresh_diagnostics();
@@ -235,14 +220,13 @@ impl DeadboltApp {
                 });
             });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Filter:").size(12.5).color(TEXT_SECONDARY));
                 theme::text_input(
                     ui,
                     egui::TextEdit::singleline(&mut self.activity_search)
                         .desired_width(220.0)
-                        .hint_text("Search app, title, or reason..."),
+                        .hint_text("Search activity..."),
                 );
                 theme::segmented_track(ui, |ui| {
                     for (f, lbl) in [
@@ -296,9 +280,9 @@ impl DeadboltApp {
                         ui.set_min_width(ui.available_width());
                         ui.label(
                             RichText::new(if self.activity_log.is_empty() {
-                                "Nothing blocked yet — apps or browser tabs stopped by Deadbolt will appear here."
+                                "No blocked activity yet."
                             } else {
-                                "No activity entries match your search."
+                                "No matching entries."
                             })
                             .size(12.5)
                             .color(TEXT_MUTED),
@@ -357,26 +341,21 @@ impl DeadboltApp {
 
         ui.add_space(12.0);
 
-        // Collapsible Rule Simulator (auto-expanded when results exist, e.g. from Test Rules)
+        // Collapsible Rule Tester
         theme::panel_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let default_open = self.dry_run_results.is_some();
             egui::CollapsingHeader::new(
-                RichText::new("Test Rules (Preview What Would Be Blocked)")
+                RichText::new("Rule Tester")
                     .size(13.5)
                     .strong()
                     .color(TEXT_PRIMARY),
             )
             .default_open(default_open)
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Check which currently open apps or windows a profile would stop, without closing anything.")
-                        .size(12.0)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Profile:").size(12.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Profile").size(12.5).color(TEXT_SECONDARY));
                     let blocks = self.blocks().to_vec();
                     if self.dry_run_target_id.is_empty() {
                         if self.editor.is_some() {
