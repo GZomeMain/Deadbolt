@@ -1657,35 +1657,6 @@ impl eframe::App for DeadboltApp {
                     ui.add_space(10.0);
                 }
 
-                if let Some((msg, is_err)) = self.toast.clone() {
-                    let accent = if is_err {
-                        ACCENT_CRIMSON
-                    } else {
-                        ACCENT_SAGE
-                    };
-                    egui::Frame::none()
-                        .fill(BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.6)))
-                        .rounding(theme::CONTROL_ROUNDING)
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(msg).color(TEXT_PRIMARY));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if theme::secondary_small_button(ui, "Dismiss", true)
-                                            .clicked()
-                                        {
-                                            self.toast = None;
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(10.0);
-                }
-
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_view {
@@ -1699,10 +1670,73 @@ impl eframe::App for DeadboltApp {
         self.render_settings_window(ctx);
         self.render_unlock_modal(ctx);
         self.render_update_modal(ctx);
+        self.render_toast_notification(ctx);
     }
 }
 
 impl DeadboltApp {
+    fn render_toast_notification(&mut self, ctx: &egui::Context) {
+        let Some((msg, is_err)) = self.toast.clone() else {
+            return;
+        };
+        let accent = if is_err { ACCENT_CRIMSON } else { ACCENT_SAGE };
+        let title = if is_err { "Action Blocked" } else { "Deadbolt" };
+
+        egui::Area::new(egui::Id::new("deadbolt_toast_notification"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.7)))
+                    .rounding(theme::PANEL_ROUNDING)
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 6.0),
+                        blur: 18.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(140),
+                    })
+                    .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(360.0);
+                        ui.set_min_width(240.0);
+                        ui.horizontal(|ui| {
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 4.0, accent);
+                            ui.label(
+                                RichText::new(title)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(accent),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×")
+                                                    .size(14.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text("Dismiss")
+                                        .clicked()
+                                    {
+                                        self.toast = None;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(msg).size(12.5).color(TEXT_PRIMARY));
+                    });
+            });
+    }
+
     fn render_settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -2067,27 +2101,41 @@ impl DeadboltApp {
 
                     theme::row_frame().show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        let mut job = egui::text::LayoutJob::default();
-                        job.wrap.max_width = ui.available_width();
-                        let typed_chars: Vec<char> = guard.typed.chars().collect();
-                        for (idx, exp_ch) in guard.expected.chars().enumerate() {
-                            let color = match typed_chars.get(idx) {
-                                Some(&t) if t == exp_ch => ACCENT_SAGE,
-                                Some(_) => ACCENT_CRIMSON,
-                                None => TEXT_PRIMARY,
-                            };
-                            job.append(
-                                &exp_ch.to_string(),
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: FontId::monospace(16.0),
-                                    color,
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        ui.add(egui::Label::new(job).selectable(false));
+                        egui::ScrollArea::vertical()
+                            .id_salt("random_text_challenge_scroll")
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                let mut job = egui::text::LayoutJob::default();
+                                job.wrap.max_width = ui.available_width();
+                                let typed_chars: Vec<char> = guard.typed.chars().collect();
+                                for (idx, exp_ch) in guard.expected.chars().enumerate() {
+                                    let color = match typed_chars.get(idx) {
+                                        Some(&t) if t == exp_ch => ACCENT_SAGE,
+                                        Some(_) => ACCENT_CRIMSON,
+                                        None => TEXT_PRIMARY,
+                                    };
+                                    job.append(
+                                        &exp_ch.to_string(),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::monospace(15.5),
+                                            color,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                ui.add(egui::Label::new(job).selectable(false));
+                            });
                     });
+
+                    ui.add_space(6.0);
+                    let typed_cnt = guard.typed.chars().count();
+                    let total_cnt = guard.expected.chars().count();
+                    ui.label(
+                        RichText::new(format!("Progress: {typed_cnt} / {total_cnt} characters"))
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
 
                     ui.add_space(8.0);
                     let mut candidate = guard.typed.clone();

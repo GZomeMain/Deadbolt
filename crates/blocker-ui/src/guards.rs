@@ -54,7 +54,8 @@ impl RandomTextInputGuard {
     }
 
     /// Validates `candidate` against `self.typed` and input events.
-    /// Returns `true` if accepted, `false` if rejected as a paste / multi-character jump.
+    /// Blocks pastes (`Ctrl+V`, `Shift+Insert`, `Event::Paste`) and large multi-character jumps
+    /// while allowing fast human typing (multiple `Event::Text` keystrokes in one frame).
     pub fn apply_edit(&mut self, events: &[egui::Event], candidate: &str) -> bool {
         if Self::has_paste_attempt(events) {
             self.paste_blocked = true;
@@ -62,7 +63,15 @@ impl RandomTextInputGuard {
         }
         let prev_len = self.typed.chars().count();
         let next_len = candidate.chars().count();
-        if next_len > prev_len + 1 {
+        let text_events_chars: usize = events
+            .iter()
+            .filter_map(|ev| match ev {
+                egui::Event::Text(s) => Some(s.chars().count()),
+                _ => None,
+            })
+            .sum();
+        let max_allowed_step = text_events_chars.max(1).min(4);
+        if next_len > prev_len + max_allowed_step {
             self.paste_blocked = true;
             return false;
         }

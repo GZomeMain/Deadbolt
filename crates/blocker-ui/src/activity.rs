@@ -1,6 +1,6 @@
 use blocker_svc::enforcer::{evaluate_enforcement, EnforcementAction};
 use blocker_svc::win_os::{WinProcessEnumerator, WinWindowEnumerator};
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, RichText, Vec2};
 use shared::os::{ProcessEnumerator, WindowEnumerator};
 use shared::protocol::ActivityLogEntry;
@@ -77,6 +77,69 @@ pub fn run_local_dry_run(profile: &BlockProfile) -> Result<(usize, usize, Vec<Dr
         })
         .collect();
     Ok((procs.len(), wins.len(), rows))
+}
+
+fn friendly_app_name(exe: &str) -> String {
+    let lower = exe.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "zen.exe" => "Zen Browser".to_string(),
+        "chrome.exe" => "Google Chrome".to_string(),
+        "msedge.exe" => "Microsoft Edge".to_string(),
+        "brave.exe" => "Brave Browser".to_string(),
+        "firefox.exe" => "Firefox".to_string(),
+        "vivaldi.exe" => "Vivaldi".to_string(),
+        "opera.exe" => "Opera".to_string(),
+        "thorium.exe" => "Thorium".to_string(),
+        "chromium.exe" => "Chromium".to_string(),
+        "waterfox.exe" => "Waterfox".to_string(),
+        "librewolf.exe" => "LibreWolf".to_string(),
+        "floorp.exe" => "Floorp".to_string(),
+        "taskmgr.exe" => "Task Manager".to_string(),
+        "regedit.exe" => "Registry Editor".to_string(),
+        "discord.exe" => "Discord".to_string(),
+        "steam.exe" => "Steam".to_string(),
+        "spotify.exe" => "Spotify".to_string(),
+        "unknown" | "" => "Unknown App".to_string(),
+        _ => {
+            let stem = exe.trim().strip_suffix(".exe").or_else(|| exe.trim().strip_suffix(".EXE")).unwrap_or(exe.trim());
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Unknown App".to_string(),
+            }
+        }
+    }
+}
+
+fn friendly_reason(reason: &str) -> String {
+    let lower = reason.trim().to_ascii_lowercase();
+    if lower.contains("matched blocked_exes") {
+        "Blocked app rule".to_string()
+    } else if lower.contains("picture-in-picture") {
+        "Picture-in-Picture video window blocked".to_string()
+    } else if lower.contains("heartbeat") || lower.contains("pong") {
+        "Browser extension stopped responding".to_string()
+    } else if lower.contains("not in allowed_browsers") {
+        "Browser is not in your allowed browsers list".to_string()
+    } else if lower.contains("bypass cli flag") {
+        "Blocked private/incognito or bypass launch flag".to_string()
+    } else if let Some(idx) = reason.find("window title matched '") {
+        let rest = &reason[idx + "window title matched '".len()..];
+        let kw = rest.trim_end_matches('\'');
+        format!("Window matched blocked keyword \"{kw}\"")
+    } else if lower.contains("brave companion") {
+        "Blocked Tor/VPN companion browser".to_string()
+    } else {
+        reason.to_string()
+    }
+}
+
+fn friendly_timestamp(raw: &str) -> String {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw.trim()) {
+        dt.with_timezone(&Local).format("%b %d, %H:%M:%S").to_string()
+    } else {
+        raw.to_string()
+    }
 }
 
 fn svc_state_label(state: SvcHealthState) -> (&'static str, egui::Color32) {
@@ -185,7 +248,7 @@ impl DeadboltApp {
                     for (f, lbl) in [
                         (ActivityFilter::All, "All"),
                         (ActivityFilter::Kills, "Apps"),
-                        (ActivityFilter::Windows, "Windows"),
+                        (ActivityFilter::Windows, "Tabs & Windows"),
                     ] {
                         if theme::segmented_option(ui, true, self.activity_filter == f, lbl)
                             .clicked()
@@ -217,9 +280,10 @@ impl DeadboltApp {
                         if q.is_empty() {
                             return true;
                         }
-                        e.exe.to_ascii_lowercase().contains(&q)
+                        friendly_app_name(&e.exe).to_ascii_lowercase().contains(&q)
+                            || e.exe.to_ascii_lowercase().contains(&q)
+                            || friendly_reason(&e.reason).to_ascii_lowercase().contains(&q)
                             || e.reason.to_ascii_lowercase().contains(&q)
-                            || e.cmdline.to_ascii_lowercase().contains(&q)
                             || e.title
                                 .as_deref()
                                 .map(|t| t.to_ascii_lowercase().contains(&q))
@@ -232,7 +296,7 @@ impl DeadboltApp {
                         ui.set_min_width(ui.available_width());
                         ui.label(
                             RichText::new(if self.activity_log.is_empty() {
-                                "Nothing blocked yet — apps or windows stopped by Deadbolt will appear here."
+                                "Nothing blocked yet — apps or browser tabs stopped by Deadbolt will appear here."
                             } else {
                                 "No activity entries match your search."
                             })
@@ -249,13 +313,21 @@ impl DeadboltApp {
                                 let (badge, col) = if entry.action.eq_ignore_ascii_case("KILL") {
                                     ("APP BLOCKED", ACCENT_CRIMSON)
                                 } else {
-                                    ("WINDOW CLOSED", ACCENT_OCHRE)
+                                    ("TAB / WINDOW CLOSED", ACCENT_OCHRE)
                                 };
+                                let app_name = friendly_app_name(&entry.exe);
+                                let headline = match entry.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                                    Some(tab_title) => format!("{tab_title}  ({app_name})"),
+                                    None => app_name.clone(),
+                                };
+                                let reason_text = friendly_reason(&entry.reason);
+                                let time_text = friendly_timestamp(&entry.timestamp);
+
                                 theme::accent_row(ui, col, BG_ROW, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         theme::status_tag(ui, badge, col);
                                         ui.label(
-                                            RichText::new(&entry.exe)
+                                            RichText::new(&headline)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
@@ -263,26 +335,18 @@ impl DeadboltApp {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.label(
-                                                    RichText::new(&entry.timestamp)
-                                                        .monospace()
-                                                        .size(11.0)
+                                                    RichText::new(&time_text)
+                                                        .size(11.5)
                                                         .color(TEXT_MUTED),
                                                 );
                                             },
                                         );
                                     });
                                     ui.label(
-                                        RichText::new(&entry.reason)
+                                        RichText::new(&reason_text)
                                             .size(12.5)
                                             .color(TEXT_SECONDARY),
                                     );
-                                    if let Some(title) = &entry.title {
-                                        ui.label(
-                                            RichText::new(format!("Window: \"{title}\""))
-                                                .size(11.5)
-                                                .color(TEXT_MUTED),
-                                        );
-                                    }
                                 });
                                 ui.add_space(5.0);
                             }
