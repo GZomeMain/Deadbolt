@@ -56,6 +56,7 @@ Root: HKLM; Subkey: "SOFTWARE\Google\Chrome\NativeMessagingHosts\com.blocker.hos
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Chromium\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\Vivaldi\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueName: ""; ValueData: "{app}\nmh-chromium.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Mozilla\NativeMessagingHosts\com.blocker.host"; ValueType: string; ValueData: "{app}\nmh-mozilla.json"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\Deadbolt\Integrity"; Flags: uninsdeletekey
 
@@ -201,31 +202,26 @@ begin
   Sleep(300);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  // Stop running services and lingering blocker-* processes before file-lock checks and upgrades
-  // while preserving C:\ProgramData\Blocker\state.json
-  StopExistingServicesForUpgrade;
-  Result := '';
-end;
-
-function IsDeadboltLockActive: Boolean;
+function IsDeadboltLockActiveFromDir(const AppDir: string): Boolean;
 var
-  AppDir, CtlPath, OutDir, OutFile: string;
+  CtlPath, OutDir, OutFile, StateFile: string;
   ResultCode: Integer;
   RawContent: AnsiString;
   StatusJson: string;
 begin
   Result := False;
-  AppDir := ExtractFileDir(ExpandConstant('{uninstallexe}'));
+  StateFile := ExpandConstant('{commonappdata}\Blocker\state.json');
   CtlPath := AddBackslash(AppDir) + 'blocker-ctl.exe';
   if not FileExists(CtlPath) then
+  begin
+    // Fail closed if state.json exists on disk but blocker-ctl.exe is unavailable
+    if FileExists(StateFile) then
+      Result := True;
     Exit;
+  end;
 
-  OutDir := GetEnv('TEMP');
-  if (OutDir = '') or (not DirExists(OutDir)) then
-    OutDir := AppDir;
-  OutFile := AddBackslash(OutDir) + 'deadbolt-uninstall-status.json';
+  OutDir := AddBackslash(AppDir);
+  OutFile := OutDir + 'deadbolt-lock-status.json';
   if FileExists(OutFile) then
     DeleteFile(OutFile);
 
@@ -236,11 +232,40 @@ begin
       StatusJson := Lowercase(String(RawContent));
       if (Pos('"locked": true', StatusJson) > 0) or (Pos('"locked":true', StatusJson) > 0) then
         Result := True;
+    end
+    else if FileExists(StateFile) then
+    begin
+      Result := True;
     end;
+  end
+  else if FileExists(StateFile) then
+  begin
+    Result := True;
   end;
 
   if FileExists(OutFile) then
     DeleteFile(OutFile);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExistingAppDir: string;
+begin
+  Result := '';
+  ExistingAppDir := ExpandConstant('{autopf}\Blocker');
+  if IsDeadboltLockActiveFromDir(ExistingAppDir) then
+  begin
+    Result := 'Deadbolt cannot be upgraded or reinstalled while a lock is currently active.';
+    Exit;
+  end;
+  // Stop running services and lingering blocker-* processes before file-lock checks and upgrades
+  // while preserving C:\ProgramData\Blocker\state.json
+  StopExistingServicesForUpgrade;
+end;
+
+function IsDeadboltLockActive: Boolean;
+begin
+  Result := IsDeadboltLockActiveFromDir(ExtractFileDir(ExpandConstant('{uninstallexe}')));
 end;
 
 function InitializeUninstall(): Boolean;

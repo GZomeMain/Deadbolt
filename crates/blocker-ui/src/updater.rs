@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -352,6 +352,13 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 /// Launches an elevated installer or HTTPS URL via Windows `ShellExecuteW`
 /// so UAC elevation prompts work cleanly from an unprivileged `blocker-ui` process.
+fn is_trusted_github_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://api.github.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
 pub fn shell_open_target(target: &str, verb: &str) -> Result<(), String> {
     let verb_w = to_wide_null(verb);
     let target_w = to_wide_null(target);
@@ -396,37 +403,51 @@ fn download_verify_and_launch(release: &ReleaseInfo) -> InstallResult {
         .timeout(Duration::from_secs(60))
         .build();
 
-    let expected_sha256 = if let Some(sums_asset) = &release.checksums_asset {
-        let sums_resp = match agent
-            .get(&sums_asset.download_url)
-            .set("User-Agent", &user_agent())
-            .call()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return InstallResult::Error(format!(
-                    "Failed downloading SHA256SUMS.txt: {e}"
-                ))
-            }
-        };
-        let sums_text = match sums_resp.into_string() {
-            Ok(s) => s,
-            Err(e) => {
-                return InstallResult::Error(format!(
-                    "Failed reading SHA256SUMS.txt: {e}"
-                ))
-            }
-        };
-        match parse_sha256_for_asset(&sums_text, &safe_name) {
-            Some(hash) => Some(hash),
-            None => {
-                return InstallResult::Error(format!(
-                    "SHA256SUMS.txt did not contain a valid checksum for {safe_name}"
-                ))
-            }
+    if !is_trusted_github_url(&asset.download_url) {
+        return InstallResult::Error(
+            "Refusing update: installer URL is not an allowed HTTPS GitHub origin.".to_string(),
+        );
+    }
+
+    let Some(sums_asset) = &release.checksums_asset else {
+        return InstallResult::Error(
+            "Refusing update: release is missing required SHA256SUMS.txt checksum asset."
+                .to_string(),
+        );
+    };
+    if !is_trusted_github_url(&sums_asset.download_url) {
+        return InstallResult::Error(
+            "Refusing update: checksums URL is not an allowed HTTPS GitHub origin.".to_string(),
+        );
+    }
+
+    let sums_resp = match agent
+        .get(&sums_asset.download_url)
+        .set("User-Agent", &user_agent())
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return InstallResult::Error(format!(
+                "Failed downloading SHA256SUMS.txt: {e}"
+            ))
         }
-    } else {
-        None
+    };
+    let sums_text = match sums_resp.into_string() {
+        Ok(s) => s,
+        Err(e) => {
+            return InstallResult::Error(format!(
+                "Failed reading SHA256SUMS.txt: {e}"
+            ))
+        }
+    };
+    let expected_sha256 = match parse_sha256_for_asset(&sums_text, &safe_name) {
+        Some(hash) => hash,
+        None => {
+            return InstallResult::Error(format!(
+                "SHA256SUMS.txt did not contain a valid checksum for {safe_name}"
+            ))
+        }
     };
 
     let resp = match agent
@@ -438,40 +459,82 @@ fn download_verify_and_launch(release: &ReleaseInfo) -> InstallResult {
         Err(e) => return InstallResult::Error(format!("Installer download failed: {e}")),
     };
 
-    let dest_path = std::env::temp_dir().join(&safe_name);
+    let staging_base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Deadbolt")
+        .join("Updates")
+        .join(format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_millis()));
+    if let Err(e) = fs::create_dir_all(&staging_base) {
+        return InstallResult::Error(format!("Failed creating update staging directory: {e}"));
+    }
+    let dest_path = staging_base.join(&safe_name);
     let mut reader = resp.into_reader();
-    let mut file = match File::create(&dest_path) {
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_path)
+    {
         Ok(f) => f,
-        Err(e) => return InstallResult::Error(format!("Failed creating temp installer: {e}")),
+        Err(e) => return InstallResult::Error(format!("Failed creating staged installer: {e}")),
     };
 
+    const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+    let mut total_bytes: u64 = 0;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > MAX_INSTALLER_BYTES {
+                    drop(file);
+                    let _ = fs::remove_file(&dest_path);
+                    return InstallResult::Error(
+                        "Refusing update: installer exceeds 256 MiB size limit.".to_string(),
+                    );
+                }
                 hasher.update(&buf[..n]);
                 if let Err(e) = file.write_all(&buf[..n]) {
+                    drop(file);
                     let _ = fs::remove_file(&dest_path);
                     return InstallResult::Error(format!("Failed writing installer: {e}"));
                 }
             }
             Err(e) => {
+                drop(file);
                 let _ = fs::remove_file(&dest_path);
                 return InstallResult::Error(format!("Download stream interrupted: {e}"));
             }
         }
     }
+    let _ = file.flush();
     drop(file);
 
     let actual_sha256 = hex::encode(hasher.finalize());
-    if let Some(expected) = expected_sha256 {
-        if !actual_sha256.eq_ignore_ascii_case(&expected) {
-            let _ = fs::remove_file(&dest_path);
-            return InstallResult::Error(format!(
-                "SHA-256 verification failed for {safe_name} (expected {expected}, got {actual_sha256})."
-            ));
+    if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = fs::remove_file(&dest_path);
+        return InstallResult::Error(format!(
+            "SHA-256 verification failed for {safe_name} (expected {expected_sha256}, got {actual_sha256})."
+        ));
+    }
+
+    // Re-verify lock status right before UAC elevation so a lock started during download cannot be bypassed.
+    if let Ok(mut pipe) = shared::pipe::WinPipeStream::connect_client(shared::PIPE_ADMIN) {
+        if shared::protocol::write_frame(&mut pipe, &shared::protocol::AdminRequest::GetStatus)
+            .is_ok()
+        {
+            if let Ok(shared::protocol::AdminResponse::Status { status }) =
+                shared::protocol::read_frame::<_, shared::protocol::AdminResponse>(&mut pipe)
+            {
+                if status.locked || status.fail_closed_tamper {
+                    let _ = fs::remove_file(&dest_path);
+                    return InstallResult::Error(
+                        "Update aborted: a lock became active during download.".to_string(),
+                    );
+                }
+            }
         }
     }
 

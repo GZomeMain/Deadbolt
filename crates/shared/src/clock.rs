@@ -3,6 +3,7 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
+use rand::RngCore;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
 use crate::schema::{EffectiveRule, LockType, PersistedState};
@@ -55,11 +56,27 @@ fn query_single_sntp(addr: &str) -> Option<DateTime<Utc>> {
 
     let mut req = [0u8; 48];
     req[0] = 0b00_100_011; // LI=0, VN=4, Mode=3 (client)
+    let mut tx_nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut tx_nonce);
+    if tx_nonce == [0u8; 8] {
+        tx_nonce[0] = 1;
+    }
+    req[40..48].copy_from_slice(&tx_nonce);
     socket.send_to(&req, addr).ok()?;
 
     let mut resp = [0u8; 48];
     let (n, _) = socket.recv_from(&mut resp).ok()?;
     if n < 48 {
+        return None;
+    }
+
+    let li = (resp[0] >> 6) & 0x3;
+    let mode = resp[0] & 0x7;
+    let stratum = resp[1];
+    if li == 3 || mode != 4 || stratum == 0 || stratum > 15 {
+        return None;
+    }
+    if resp[24..32] != tx_nonce {
         return None;
     }
 
@@ -85,6 +102,8 @@ pub struct ClockTickOutcome {
 pub struct LockClockTracker {
     last_tick_mono_ms: u64,
     last_tick_wall_utc: DateTime<Utc>,
+    baseline_mono_ms: u64,
+    baseline_wall_utc: DateTime<Utc>,
     trusted_utc: DateTime<Utc>,
     last_checkpoint_mono_ms: u64,
     last_allowance_broadcast_mono_ms: u64,
@@ -97,7 +116,43 @@ impl LockClockTracker {
         Self {
             last_tick_mono_ms: mono,
             last_tick_wall_utc: wall,
+            baseline_mono_ms: mono,
+            baseline_wall_utc: wall,
             trusted_utc: wall,
+            last_checkpoint_mono_ms: mono,
+            last_allowance_broadcast_mono_ms: mono,
+        }
+    }
+
+    /// Initializes the clock tracker using persisted checkpoint/tamper state so an
+    /// offline clock jump across a reboot cannot silently reset `trusted_utc`.
+    pub fn from_persisted(clock: &dyn ClockSource, state: &mut PersistedState) -> Self {
+        let mono = clock.monotonic_ms();
+        let wall = clock.wall_utc();
+        let min_trusted = state
+            .last_sntp_verified_utc
+            .map(|s| s.max(state.last_checkpoint_utc))
+            .unwrap_or(state.last_checkpoint_utc);
+
+        let has_prior_checkpoint = state.last_checkpoint_utc > DateTime::<Utc>::UNIX_EPOCH;
+        let backward_on_boot =
+            has_prior_checkpoint && wall < min_trusted - chrono::Duration::seconds(CLOCK_SKEW_TOLERANCE_SECS);
+        if backward_on_boot {
+            state.wall_clock_tampered = true;
+        }
+
+        let trusted_utc = if state.wall_clock_tampered && has_prior_checkpoint {
+            min_trusted
+        } else {
+            wall
+        };
+
+        Self {
+            last_tick_mono_ms: mono,
+            last_tick_wall_utc: wall,
+            baseline_mono_ms: mono,
+            baseline_wall_utc: trusted_utc,
+            trusted_utc,
             last_checkpoint_mono_ms: mono,
             last_allowance_broadcast_mono_ms: mono,
         }
@@ -128,6 +183,19 @@ impl LockClockTracker {
         try_sntp: bool,
         active_allowance_ids: &HashSet<String>,
     ) -> ClockTickOutcome {
+        let sntp_utc = if try_sntp { clock.query_sntp() } else { None };
+        self.tick_with_sntp_result(state, clock, sntp_utc, active_allowance_ids)
+    }
+
+    /// Same as `tick_with_activity`, but accepts a pre-fetched SNTP result so callers
+    /// can perform network I/O outside any service state mutex.
+    pub fn tick_with_sntp_result(
+        &mut self,
+        state: &mut PersistedState,
+        clock: &dyn ClockSource,
+        sntp_utc: Option<DateTime<Utc>>,
+        active_allowance_ids: &HashSet<String>,
+    ) -> ClockTickOutcome {
         let now_mono = clock.monotonic_ms();
         let now_wall = clock.wall_utc();
 
@@ -144,10 +212,17 @@ impl LockClockTracker {
             .signed_duration_since(self.last_tick_wall_utc)
             .num_seconds();
 
+        let cum_mono_secs = now_mono.saturating_sub(self.baseline_mono_ms) / 1000;
+        let cum_wall_secs = now_wall
+            .signed_duration_since(self.baseline_wall_utc)
+            .num_seconds();
+
         let mut wall_jump_detected = false;
         if !rebooted
             && (delta_wall_secs > (delta_mono_secs as i64) + CLOCK_SKEW_TOLERANCE_SECS
-                || delta_wall_secs < -(CLOCK_SKEW_TOLERANCE_SECS))
+                || delta_wall_secs < -(CLOCK_SKEW_TOLERANCE_SECS)
+                || cum_wall_secs > (cum_mono_secs as i64) + CLOCK_SKEW_TOLERANCE_SECS
+                || cum_wall_secs < -(CLOCK_SKEW_TOLERANCE_SECS))
         {
             state.wall_clock_tampered = true;
             wall_jump_detected = true;
@@ -157,16 +232,25 @@ impl LockClockTracker {
         if rebooted {
             self.last_tick_mono_ms = now_mono;
             self.last_checkpoint_mono_ms = now_mono;
+            self.baseline_mono_ms = now_mono;
+            self.baseline_wall_utc = self.trusted_utc;
         } else if delta_mono_secs > 0 {
             self.last_tick_mono_ms += delta_mono_secs * 1000;
         }
         self.last_tick_wall_utc = now_wall;
 
-        let sntp_utc = if try_sntp { clock.query_sntp() } else { None };
-        if let Some(verified) = sntp_utc {
+        let accepted_sntp = sntp_utc.filter(|verified| {
+            state
+                .last_sntp_verified_utc
+                .map(|prev| *verified >= prev)
+                .unwrap_or(true)
+        });
+        if let Some(verified) = accepted_sntp {
             state.last_sntp_verified_utc = Some(verified);
             state.wall_clock_tampered = false;
             self.trusted_utc = verified;
+            self.baseline_mono_ms = now_mono;
+            self.baseline_wall_utc = verified;
         } else if !state.wall_clock_tampered {
             self.trusted_utc = now_wall;
         } else if delta_mono_secs > 0 {

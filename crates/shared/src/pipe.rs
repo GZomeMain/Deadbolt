@@ -15,21 +15,24 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, WaitNamedPipeW,
-    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-/// Explicit Named Pipe DACL allowing SYSTEM + Built-in Administrators full access and
-/// Authenticated Users (standard UAC-split browser/UI processes) read/write access.
-pub const PIPE_DACL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+/// Explicit Named Pipe DACL allowing SYSTEM full access and Built-in Administrators /
+/// Authenticated Users read/write/attributes/synchronize (`0x0012019B`), strictly excluding
+/// `FILE_CREATE_PIPE_INSTANCE` (`0x0004`), `WRITE_DAC`, and `WRITE_OWNER`.
+pub const PIPE_DACL_SDDL: &str =
+    "D:(A;;GA;;;SY)(A;;GA;;;OW)(A;;0x0012019B;;;BA)(A;;0x0012019B;;;AU)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcceptOutcome {
@@ -82,6 +85,14 @@ pub struct WinPipeStream {
 
 impl WinPipeStream {
     pub fn create_server(pipe_name: &str) -> io::Result<Self> {
+        Self::create_server_inner(pipe_name, false)
+    }
+
+    pub fn create_first_server(pipe_name: &str) -> io::Result<Self> {
+        Self::create_server_inner(pipe_name, true)
+    }
+
+    fn create_server_inner(pipe_name: &str, first_instance: bool) -> io::Result<Self> {
         let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
         let sd = PipeSecurityDescriptor::from_sddl(PIPE_DACL_SDDL)?;
         let sa = SECURITY_ATTRIBUTES {
@@ -89,11 +100,18 @@ impl WinPipeStream {
             lpSecurityDescriptor: sd.as_ptr(),
             bInheritHandle: 0,
         };
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | FILE_FLAG_OVERLAPPED
+            | if first_instance {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
         let handle = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
                 65536,
@@ -157,6 +175,8 @@ impl WinPipeStream {
                 if stop_flag.load(Ordering::Acquire) {
                     unsafe {
                         CancelIoEx(handle, &ov);
+                        let mut transferred: u32 = 0;
+                        GetOverlappedResult(handle, &ov, &mut transferred, 1);
                         CloseHandle(event);
                     }
                     return Ok(AcceptOutcome::Stopped);
@@ -166,6 +186,8 @@ impl WinPipeStream {
             let wait_err = io::Error::last_os_error();
             unsafe {
                 CancelIoEx(handle, &ov);
+                let mut transferred: u32 = 0;
+                GetOverlappedResult(handle, &ov, &mut transferred, 1);
                 CloseHandle(event);
             }
             return Err(wait_err);
@@ -209,7 +231,6 @@ impl WinPipeStream {
 
     pub fn disconnect(&self) {
         if self.is_server {
-            self.flush_buffers();
             unsafe { DisconnectNamedPipe(self.raw_handle()) };
         }
     }
@@ -259,6 +280,7 @@ impl WinPipeStream {
     fn connect_client_inner(pipe_name: &str, overlapped: bool) -> io::Result<Self> {
         let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
         let flags = if overlapped { FILE_FLAG_OVERLAPPED } else { 0 };
+        let mut last_err: u32 = ERROR_PIPE_BUSY;
         for _ in 0..10 {
             let handle = unsafe {
                 CreateFileW(
@@ -281,13 +303,14 @@ impl WinPipeStream {
                 });
             }
             let err = unsafe { GetLastError() };
+            last_err = err;
             if err == ERROR_PIPE_BUSY {
                 unsafe { WaitNamedPipeW(wide.as_ptr(), 500) };
                 continue;
             }
             return Err(io::Error::from_raw_os_error(err as i32));
         }
-        Err(io::Error::last_os_error())
+        Err(io::Error::from_raw_os_error(last_err as i32))
     }
 }
 

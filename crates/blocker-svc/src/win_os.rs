@@ -156,11 +156,22 @@ fn query_process_cmdline(handle: HANDLE) -> Option<String> {
     if status < 0 {
         return None;
     }
-    if buf.len() * size_of::<u64>() < size_of::<UnicodeString>() {
+    let byte_len = buf.len() * size_of::<u64>();
+    if byte_len < size_of::<UnicodeString>() {
         return None;
     }
     let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
     if us.buffer.is_null() || us.length == 0 {
+        return None;
+    }
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start + byte_len;
+    let str_ptr = us.buffer as usize;
+    let str_bytes = us.length as usize;
+    if str_ptr < buf_start
+        || str_ptr.saturating_add(str_bytes) > buf_end
+        || str_ptr % std::mem::align_of::<u16>() != 0
+    {
         return None;
     }
     let char_len = (us.length / 2) as usize;

@@ -26,6 +26,7 @@ import {
 
 const NMH_HOST = "com.blocker.host";
 const NMH_COMMAND_TIMEOUT_MS = 5000;
+const KEEPALIVE_ALARM_NAME = "deadbolt-keepalive";
 
 let port: chrome.runtime.Port | null = null;
 let rulesVersion = 0;
@@ -38,7 +39,7 @@ let routineRemainingCycles: number | null = null;
 let lastSyncAtMs: number | null = null;
 let lastError: string | null = null;
 let sessionSecret: string | null = null;
-let reconnectTimer: number | null = null;
+let reconnectLoopActive = false;
 let nextRequestSeq = 0;
 
 interface PendingNmhCommand {
@@ -154,9 +155,21 @@ function closeTabSafe(tabId: number): void {
   }
 }
 
+function isCheckableWebsiteUrl(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://") ||
+    lower.startsWith("view-source:") ||
+    lower.startsWith("blob:") ||
+    lower.startsWith("filesystem:") ||
+    lower.startsWith("data:")
+  );
+}
+
 function maybeBlockWebsiteTab(tabId: number, url: string | undefined): void {
   if (!isStrictLockActive() || !url || !activeRule?.websites) return;
-  if (!url.startsWith("https://") && !url.startsWith("http://")) return;
+  if (!isCheckableWebsiteUrl(url)) return;
   const blockedBaseUrl = api.runtime.getURL("blocked.html");
   if (url.startsWith(blockedBaseUrl)) return;
 
@@ -347,48 +360,19 @@ function connectNativeHost(): void {
 }
 
 function scheduleReconnect(): void {
-  if (reconnectTimer !== null) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connectNativeHost();
-  }, 1000) as unknown as number;
+  if (reconnectLoopActive) return;
+  reconnectLoopActive = true;
+  void (async () => {
+    while (!port) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (port) break;
+      connectNativeHost();
+    }
+    reconnectLoopActive = false;
+  })();
 }
 
-if (api.webNavigation?.onBeforeNavigate) {
-  api.webNavigation.onBeforeNavigate.addListener((details) => {
-    if (!isStrictLockActive()) return;
-    if (details.frameId !== 0) return;
-    maybeBlockWebsiteTab(details.tabId, details.url);
-  });
-}
-
-api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (!isStrictLockActive()) return;
-  const url = changeInfo.url;
-  if (!url) return;
-  if (url.startsWith("https://") || url.startsWith("http://")) {
-    maybeBlockWebsiteTab(tabId, url);
-    return;
-  }
-  if (isRestrictedSettingsUrl(url)) {
-    closeTabSafe(tabId);
-  }
-});
-
-api.tabs.onCreated.addListener((tab) => {
-  if (!isStrictLockActive()) return;
-  const url = tab.url;
-  if (!url || tab.id === undefined) return;
-  if (url.startsWith("https://") || url.startsWith("http://")) {
-    maybeBlockWebsiteTab(tab.id, url);
-    return;
-  }
-  if (isRestrictedSettingsUrl(url)) {
-    closeTabSafe(tab.id);
-  }
-});
-
-storageGet([
+const ruleInitPromise = storageGet([
   "activeRule",
   "rulesVersion",
   "profiles",
@@ -398,26 +382,103 @@ storageGet([
   "routineRemainingCycles",
   "lastSyncAtMs",
 ]).then((data) => {
-  if (data.activeRule) activeRule = data.activeRule as EffectiveRule;
-  if (typeof data.rulesVersion === "number") rulesVersion = data.rulesVersion;
-  if (Array.isArray(data.profiles)) profiles = data.profiles as BlockProfileSummary[];
-  if (typeof data.allowanceRemainingSecs === "number") {
+  if (data.activeRule && activeRule === null) activeRule = data.activeRule as EffectiveRule;
+  if (typeof data.rulesVersion === "number" && rulesVersion === 0) rulesVersion = data.rulesVersion;
+  if (Array.isArray(data.profiles) && profiles.length === 0) {
+    profiles = data.profiles as BlockProfileSummary[];
+  }
+  if (typeof data.allowanceRemainingSecs === "number" && allowanceRemainingSecs === null) {
     allowanceRemainingSecs = data.allowanceRemainingSecs;
   }
-  if (data.routinePhase === "work" || data.routinePhase === "break") {
+  if (
+    (data.routinePhase === "work" || data.routinePhase === "break") &&
+    routinePhase === null
+  ) {
     routinePhase = data.routinePhase;
   }
-  if (typeof data.routinePhaseRemainingSecs === "number") {
+  if (
+    typeof data.routinePhaseRemainingSecs === "number" &&
+    routinePhaseRemainingSecs === null
+  ) {
     routinePhaseRemainingSecs = data.routinePhaseRemainingSecs;
   }
-  if (typeof data.routineRemainingCycles === "number") {
+  if (typeof data.routineRemainingCycles === "number" && routineRemainingCycles === null) {
     routineRemainingCycles = data.routineRemainingCycles;
   }
-  if (typeof data.lastSyncAtMs === "number") {
+  if (typeof data.lastSyncAtMs === "number" && lastSyncAtMs === null) {
     lastSyncAtMs = data.lastSyncAtMs;
   }
   enforceRestrictedTabs();
   broadcastPopupState();
+});
+
+async function handleNavigationOrTabCheck(tabId: number, url: string | undefined): Promise<void> {
+  if (!url) return;
+  if (activeRule === null) {
+    await ruleInitPromise;
+  }
+  if (!isStrictLockActive()) return;
+  if (isRestrictedSettingsUrl(url)) {
+    closeTabSafe(tabId);
+    return;
+  }
+  if (isCheckableWebsiteUrl(url)) {
+    maybeBlockWebsiteTab(tabId, url);
+  }
+}
+
+if (api.webNavigation?.onBeforeNavigate) {
+  api.webNavigation.onBeforeNavigate.addListener((details) => {
+    if (details.frameId !== 0) return;
+    void handleNavigationOrTabCheck(details.tabId, details.url);
+  });
+}
+
+const webNav = api.webNavigation as unknown as
+  | {
+      onBeforeRedirect?: {
+        addListener: (
+          cb: (details: { tabId: number; frameId: number; url: string }) => void
+        ) => void;
+      };
+    }
+  | undefined;
+
+if (webNav?.onBeforeRedirect) {
+  webNav.onBeforeRedirect.addListener((details) => {
+    if (details.frameId !== 0) return;
+    void handleNavigationOrTabCheck(details.tabId, details.url);
+  });
+}
+
+api.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  void handleNavigationOrTabCheck(tabId, changeInfo.url);
+});
+
+api.tabs.onCreated.addListener((tab) => {
+  if (tab.id === undefined) return;
+  void handleNavigationOrTabCheck(tab.id, tab.url);
+});
+
+if (api.alarms?.create && api.alarms?.onAlarm) {
+  try {
+    api.alarms.create(KEEPALIVE_ALARM_NAME, { periodInMinutes: 1 });
+  } catch {
+    // Ignore
+  }
+  api.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === KEEPALIVE_ALARM_NAME && !port) {
+      connectNativeHost();
+    }
+  });
+}
+
+api.runtime?.onStartup?.addListener(() => {
+  if (!port) connectNativeHost();
+});
+
+api.runtime?.onInstalled?.addListener(() => {
+  if (!port) connectNativeHost();
 });
 
 api.runtime.onMessage.addListener((raw: unknown, _sender, sendResponse) => {

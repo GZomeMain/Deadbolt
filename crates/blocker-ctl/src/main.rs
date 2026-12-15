@@ -181,6 +181,9 @@ fn main() -> Result<()> {
             let resp = send_admin_request(&AdminRequest::GetStatus)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
+                if let AdminResponse::Error { message } = resp {
+                    bail!("service error: {message}");
+                }
             } else {
                 match resp {
                     AdminResponse::Status { status } | AdminResponse::Ok { status, .. } => {

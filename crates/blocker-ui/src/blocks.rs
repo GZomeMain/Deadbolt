@@ -1391,15 +1391,17 @@ impl DeadboltApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Lock End (from now):");
-                    ui.add(egui::DragValue::new(&mut ed.sched_days).range(0..=365));
+                    let d_resp = ui.add(egui::DragValue::new(&mut ed.sched_days).range(0..=365));
                     ui.label("days");
-                    ui.add(egui::DragValue::new(&mut ed.sched_hours).range(0..=23));
+                    let h_resp = ui.add(egui::DragValue::new(&mut ed.sched_hours).range(0..=23));
                     ui.label("hours");
-                    let candidate = now
-                        + chrono::Duration::days(ed.sched_days as i64)
-                        + chrono::Duration::hours(ed.sched_hours as i64);
-                    if !locked || candidate >= *lock_end_utc {
-                        *lock_end_utc = candidate;
+                    if d_resp.changed() || h_resp.changed() {
+                        let candidate = now
+                            + chrono::Duration::days(ed.sched_days as i64)
+                            + chrono::Duration::hours(ed.sched_hours as i64);
+                        if !locked || candidate >= *lock_end_utc {
+                            *lock_end_utc = candidate;
+                        }
                     }
                     let local_end = lock_end_utc.with_timezone(&Local);
                     ui.label(

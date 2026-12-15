@@ -34,9 +34,17 @@ pub fn log_hb_debug(msg: &str) {
     eprintln!("{msg}");
     #[cfg(not(test))]
     {
+        const MAX_HB_LOG_BYTES: u64 = 512 * 1024;
         let log_path = PathBuf::from(shared::STATE_DIR).join("hb-debug.log");
         if let Some(parent) = log_path.parent() {
             let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = fs::metadata(&log_path) {
+            if meta.len() >= MAX_HB_LOG_BYTES {
+                let rotated = PathBuf::from(shared::STATE_DIR).join("hb-debug.log.1");
+                let _ = fs::remove_file(&rotated);
+                let _ = fs::rename(&log_path, &rotated);
+            }
         }
         if let Ok(mut f) = fs::OpenOptions::new()
             .create(true)
@@ -152,9 +160,9 @@ impl PipeClientVerifier for WinPipeClientVerifier {
     }
 }
 
-pub fn query_pipe_client_pid(pipe_handle: HANDLE) -> Option<u32> {
+pub unsafe fn query_pipe_client_pid(pipe_handle: HANDLE) -> Option<u32> {
     let mut pid: u32 = 0;
-    let ok = unsafe { GetNamedPipeClientProcessId(pipe_handle, &mut pid) };
+    let ok = GetNamedPipeClientProcessId(pipe_handle, &mut pid);
     if ok != 0 && pid > 0 {
         Some(pid)
     } else {
@@ -219,6 +227,20 @@ impl HeartbeatCoordinator {
     pub fn on_disconnect(&mut self, root_pid: u32) {
         if let Some(sess) = self.sessions.get_mut(&root_pid) {
             sess.connected = false;
+        }
+    }
+
+    /// Resets heartbeat and cold-start timers after a system sleep/wake jump so
+    /// legitimate browsers are not killed immediately upon resume.
+    pub fn on_system_wake(&mut self, now_mono_ms: u64) {
+        for sess in self.sessions.values_mut() {
+            if sess.connected {
+                sess.last_valid_pong_ms = Some(now_mono_ms);
+                sess.last_ping_sent_ms = now_mono_ms;
+            }
+        }
+        for tracked in self.tracked_roots.values_mut() {
+            tracked.first_seen_ms = now_mono_ms;
         }
     }
 

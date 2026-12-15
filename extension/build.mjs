@@ -46,7 +46,7 @@ function buildManifests(keyB64) {
     version: EXT_VERSION,
     description: "Deadbolt website, YouTube channel, PiP, and fail-closed browser heartbeat enforcer.",
     key: keyB64,
-    permissions: ["nativeMessaging", "tabs", "storage", "webNavigation"],
+    permissions: ["nativeMessaging", "tabs", "storage", "webNavigation", "alarms"],
     host_permissions: ALL_URLS_MATCHES,
     action: {
       default_popup: "popup.html",

@@ -25,6 +25,7 @@ interface DeadboltChannelMsg {
   videoId: string | null;
   channelId: string | null;
   handle: string | null;
+  isLive?: boolean;
 }
 
 type PlayerLike = HTMLElement & {
@@ -44,7 +45,7 @@ type FlexyLike = HTMLElement & {
 
   const videoChannelCache = new Map<
     string,
-    { channelId: string | null; handle: string | null }
+    { channelId: string | null; handle: string | null; isLive: boolean }
   >();
   let lastUrl = location.href;
   let lastVideoId = extractVideoIdFromUrl(location.href);
@@ -56,15 +57,18 @@ type FlexyLike = HTMLElement & {
   function cacheVideoChannel(
     videoId: string | null,
     channelId: string | null,
-    handle: string | null
+    handle: string | null,
+    isLive = false
   ): void {
-    if (!videoId || (!channelId && !handle)) return;
+    if (!videoId || (!channelId && !handle && !isLive)) return;
     const prev = videoChannelCache.get(videoId);
     const mergedChannelId = channelId ?? prev?.channelId ?? null;
     const mergedHandle = handle ?? prev?.handle ?? null;
+    const mergedIsLive = Boolean(isLive || prev?.isLive);
     videoChannelCache.set(videoId, {
       channelId: mergedChannelId,
       handle: mergedHandle,
+      isLive: mergedIsLive,
     });
     if (videoChannelCache.size > 24) {
       const oldestKey = videoChannelCache.keys().next().value;
@@ -85,9 +89,10 @@ type FlexyLike = HTMLElement & {
     videoId: string | null,
     channelId: string | null,
     handle: string | null,
-    forceEmit = false
+    forceEmit = false,
+    isLive = false
   ): void {
-    const sig = `${event}|${url}|${videoId ?? ""}|${channelId ?? ""}|${handle ?? ""}`;
+    const sig = `${event}|${url}|${videoId ?? ""}|${channelId ?? ""}|${handle ?? ""}|${isLive ? 1 : 0}`;
     if (!forceEmit && sig === lastPostSignature) {
       return;
     }
@@ -99,6 +104,7 @@ type FlexyLike = HTMLElement & {
       videoId,
       channelId,
       handle,
+      isLive,
     };
     window.postMessage(msg, "*");
   }
@@ -106,26 +112,27 @@ type FlexyLike = HTMLElement & {
   function verifyCandidate(
     cand: ExtractedChannelInfo,
     currentVideoId: string | null
-  ): { channelId: string | null; handle: string | null } | null {
+  ): { channelId: string | null; handle: string | null; isLive: boolean } | null {
     if (currentVideoId && cand.videoId && cand.videoId !== currentVideoId) {
       return null;
     }
-    return { channelId: cand.channelId, handle: cand.handle };
+    return { channelId: cand.channelId, handle: cand.handle, isLive: cand.isLive };
   }
 
   function mergeInfo(
-    acc: { channelId: string | null; handle: string | null },
-    next: { channelId: string | null; handle: string | null } | null
+    acc: { channelId: string | null; handle: string | null; isLive: boolean },
+    next: { channelId: string | null; handle: string | null; isLive?: boolean } | null
   ): void {
     if (!next) return;
     if (!acc.channelId && next.channelId) acc.channelId = next.channelId;
     if (!acc.handle && next.handle) acc.handle = next.handle;
+    if (next.isLive) acc.isLive = true;
   }
 
   function resolveFromPlayerElements(
     currentVideoId: string | null
-  ): { channelId: string | null; handle: string | null } {
-    const out = { channelId: null as string | null, handle: null as string | null };
+  ): { channelId: string | null; handle: string | null; isLive: boolean } {
+    const out = { channelId: null as string | null, handle: null as string | null, isLive: false };
 
     for (const id of ["movie_player", "shorts-player"]) {
       const player = document.getElementById(id) as PlayerLike | null;
@@ -259,10 +266,10 @@ type FlexyLike = HTMLElement & {
     event: DeadboltChannelMsg["event"],
     detail?: unknown,
     forceEmit = false
-  ): { channelId: string | null; handle: string | null } {
+  ): { channelId: string | null; handle: string | null; isLive: boolean } {
     const currentUrl = location.href;
     const currentVideoId = extractVideoIdFromUrl(currentUrl);
-    const acc = { channelId: null as string | null, handle: null as string | null };
+    const acc = { channelId: null as string | null, handle: null as string | null, isLive: false };
 
     if (currentVideoId) {
       const cached = videoChannelCache.get(currentVideoId);
@@ -289,15 +296,15 @@ type FlexyLike = HTMLElement & {
       mergeInfo(acc, resolveFromDomFallbacks(currentVideoId));
     }
 
-    if (currentVideoId && (acc.channelId || acc.handle)) {
-      cacheVideoChannel(currentVideoId, acc.channelId, acc.handle);
+    if (currentVideoId && (acc.channelId || acc.handle || acc.isLive)) {
+      cacheVideoChannel(currentVideoId, acc.channelId, acc.handle, acc.isLive);
     }
 
     if (acc.channelId) {
       clearPollTimers();
     }
 
-    postInfo(event, currentUrl, currentVideoId, acc.channelId, acc.handle, forceEmit);
+    postInfo(event, currentUrl, currentVideoId, acc.channelId, acc.handle, forceEmit, acc.isLive);
     return acc;
   }
 
@@ -337,10 +344,10 @@ type FlexyLike = HTMLElement & {
   function handleApiPayload(json: unknown, requestVideoId: string | null): void {
     const info = extractChannelInfo(json);
     const payloadVideoId = info.videoId ?? requestVideoId;
-    if (!info.channelId && !info.handle) return;
+    if (!info.channelId && !info.handle && !info.isLive) return;
 
     if (payloadVideoId) {
-      cacheVideoChannel(payloadVideoId, info.channelId, info.handle);
+      cacheVideoChannel(payloadVideoId, info.channelId, info.handle, info.isLive);
     }
 
     const currentUrl = location.href;
@@ -353,7 +360,15 @@ type FlexyLike = HTMLElement & {
     if (info.channelId) {
       clearPollTimers();
     }
-    postInfo("api", currentUrl, currentVideoId ?? payloadVideoId, info.channelId, info.handle);
+    postInfo(
+      "api",
+      currentUrl,
+      currentVideoId ?? payloadVideoId,
+      info.channelId,
+      info.handle,
+      false,
+      info.isLive
+    );
   }
 
   function isWatchedApiUrl(urlStr: string): boolean {
@@ -511,5 +526,8 @@ type FlexyLike = HTMLElement & {
   }
 
   // Immediately inspect already-populated globals/player/DOM (critical for MV2 <script> injection timing)
-  resolveAllSources("init", undefined, true);
+  const initResolved = resolveAllSources("init", undefined, true);
+  if (!initResolved.channelId) {
+    scheduleFollowUpPolls();
+  }
 })();

@@ -36,7 +36,7 @@ jobs:
 
       - name: Build release Rust binaries
         shell: pwsh
-        run: cargo build --workspace --release
+        run: cargo build --workspace --release --locked
 
       - name: Sign Gecko extension (optional if AMO secrets configured)
         shell: pwsh
@@ -71,6 +71,13 @@ jobs:
           }
           $tag = $env:GITHUB_REF_NAME
           $cleanVer = $tag.TrimStart('v', 'V')
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+            if ($cargoVer -ne $cleanVer) {
+              throw "Tag version '$cleanVer' does not match Cargo.toml workspace version '$cargoVer'"
+            }
+          }
           New-Item -ItemType Directory -Force -Path "target/installer" | Out-Null
           & $iscc "/DMyAppVersion=$cleanVer" "/Otarget/installer" "/FDeadbolt-Setup-$tag" installer/deadbolt.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

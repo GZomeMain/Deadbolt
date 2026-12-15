@@ -30,17 +30,21 @@ foreach ($svc in @("BlockerSvc", "BlockerWatchdog")) {
 }
 
 function Lock-RegistryKeyAcl {
-    param([string]$RegPath)
+    param(
+        [string]$RegPath,
+        [bool]$AllowUsersRead = $false
+    )
     if (-not (Test-Path $RegPath)) { return }
     $acl = Get-Acl -Path $RegPath
-    $BackupLines += "[REG:$RegPath]"
-    $BackupLines += $acl.Sddl
+    $script:BackupLines += "[REG:$RegPath]"
+    $script:BackupLines += $acl.Sddl
 
     $newAcl = New-Object System.Security.AccessControl.RegistrySecurity
     $newAcl.SetAccessRuleProtection($true, $false)
 
     $sysSid = New-Object System.Security.Principal.SecurityIdentifier("SY")
     $baSid  = New-Object System.Security.Principal.SecurityIdentifier("BA")
+    $newAcl.SetOwner($sysSid)
 
     $sysRule = New-Object System.Security.AccessControl.RegistryAccessRule(
         $sysSid,
@@ -58,6 +62,17 @@ function Lock-RegistryKeyAcl {
     )
     $newAcl.AddAccessRule($sysRule)
     $newAcl.AddAccessRule($baRule)
+    if ($AllowUsersRead) {
+        $auSid = New-Object System.Security.Principal.SecurityIdentifier("AU")
+        $auRule = New-Object System.Security.AccessControl.RegistryAccessRule(
+            $auSid,
+            [System.Security.AccessControl.RegistryRights]::ReadKey,
+            [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $newAcl.AddAccessRule($auRule)
+    }
     Set-Acl -Path $RegPath -AclObject $newAcl
 }
 
@@ -77,9 +92,9 @@ foreach ($pair in @(
     Set-ItemProperty -Path $IntegrityKey -Name $pair.Name -Value $hash -Type String
 }
 
-# 3. Configure 1000 ms auto-restart recovery and hardened DACLs via sc.exe
+# 3. Configure 1000 ms auto-restart recovery and hardened DACLs via sc.exe (including O:SYG:SY owner)
 # Strips WP (pause/continue), DC (stop), SD (delete), WD (write DACL), WO (write owner) from BA while keeping SY full control.
-$HardenedServiceSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;BA)(A;;CCLCSWLOCRRC;;;IU)"
+$HardenedServiceSddl = "O:SYG:SYD:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;BA)(A;;CCLCSWLOCRRC;;;IU)"
 foreach ($svc in @("BlockerSvc", "BlockerWatchdog")) {
     & sc.exe failure $svc reset= 0 actions= restart/1000/restart/1000/restart/1000 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe failure $svc failed" }
@@ -87,14 +102,18 @@ foreach ($svc in @("BlockerSvc", "BlockerWatchdog")) {
     & sc.exe failureflag $svc 1 | Out-Null
     & sc.exe sdset $svc $HardenedServiceSddl | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe sdset $svc failed" }
+
+    foreach ($sb in @("Minimal", "Network")) {
+        $sbKey = "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\$sb\$svc"
+        New-Item -Path $sbKey -Force | Out-Null
+        Set-ItemProperty -Path $sbKey -Name "(Default)" -Value "Service" -Type String
+    }
 }
 
-# 4. Lock C:\Program Files\Blocker\ (Administrators:RX, SYSTEM:F) and C:\ProgramData\Blocker\ (Administrators:R, SYSTEM:F)
-& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)RX" | Out-Null
+# 4. Lock C:\Program Files\Blocker\ (Users/Administrators:RX, SYSTEM:F) so Medium-IL browsers can spawn blocker-nmh.exe
+& icacls $InstallDir /setowner "NT AUTHORITY\SYSTEM" | Out-Null
+& icacls $InstallDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)RX" "Users:(OI)(CI)RX" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls failed for $InstallDir" }
-
-& icacls $StateDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)R" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "icacls failed for $StateDir" }
 
 # 5. Hide Date & Time, Installed Apps, and Recovery pages in Windows Settings
 $ExplorerPolicies = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer"
@@ -138,6 +157,8 @@ $GeckoInstallDirs = @(
     "C:\Program Files\Ablaze Floorp"
 )
 
+$DefaultXpiPath = Join-Path $InstallDir "deadbolt.xpi"
+$DefaultXpiUrl = "file:///" + ($DefaultXpiPath -replace "\\", "/")
 $GeckoPolicyObj = @{
     policies = @{
         DisablePrivateBrowsing = $true
@@ -146,14 +167,15 @@ $GeckoPolicyObj = @{
         DisableDeveloperTools = $true
         ExtensionSettings = @{
             "deadbolt@deadbolt.invalid" = @{
-                installation_mode = if ([string]::IsNullOrWhiteSpace($GeckoXpiPath)) { "normal_installed" } else { "force_installed" }
-                install_url = if ([string]::IsNullOrWhiteSpace($GeckoXpiPath)) { "file:///C:/Program%20Files/Blocker/extension/gecko-mv2.xpi" } else { $GeckoXpiPath }
+                installation_mode = "force_installed"
+                install_url = if ([string]::IsNullOrWhiteSpace($GeckoXpiPath)) { $DefaultXpiUrl } else { $GeckoXpiPath }
             }
         }
     }
 }
 
 $GeckoPolicyJson = $GeckoPolicyObj | ConvertTo-Json -Depth 6
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 foreach ($dir in $GeckoInstallDirs) {
     if (Test-Path $dir) {
         $distDir = Join-Path $dir "distribution"
@@ -162,20 +184,27 @@ foreach ($dir in $GeckoInstallDirs) {
         if (Test-Path $policyFile) {
             Set-ItemProperty -Path $policyFile -Name IsReadOnly -Value $false
         }
-        Set-Content -Path $policyFile -Value $GeckoPolicyJson -Encoding UTF8
+        [System.IO.File]::WriteAllText($policyFile, $GeckoPolicyJson, $Utf8NoBom)
         Set-ItemProperty -Path $policyFile -Name IsReadOnly -Value $true
         Write-Host "Wrote read-only Gecko policy file at $policyFile"
     }
 }
 
-# 8. Lock registry key ACLs (SYSTEM:FullControl, Administrators:ReadKey, disable inheritance)
-$RegistryPathsToLock = @(
+# 8. Backup ACLs before locking $StateDir, then lock registry and state directory ACLs
+$AdminLockedRegistryPaths = @(
     "HKLM:\SOFTWARE\Deadbolt\Integrity",
     "HKLM:\SOFTWARE\Deadbolt",
+    "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\BlockerSvc",
+    "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Minimal\BlockerWatchdog",
+    "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\BlockerSvc",
+    "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\BlockerWatchdog"
+)
+$BrowserReadableRegistryPaths = @(
     "HKLM:\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.blocker.host",
     "HKLM:\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.blocker.host",
     "HKLM:\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.blocker.host",
     "HKLM:\SOFTWARE\Chromium\NativeMessagingHosts\com.blocker.host",
+    "HKLM:\SOFTWARE\Vivaldi\NativeMessagingHosts\com.blocker.host",
     "HKLM:\SOFTWARE\Mozilla\NativeMessagingHosts\com.blocker.host",
     "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
     "HKLM:\SOFTWARE\Policies\Google\Chrome",
@@ -185,7 +214,7 @@ $RegistryPathsToLock = @(
     "HKLM:\SOFTWARE\Policies\Opera Software\Opera Stable"
 )
 
-foreach ($regKey in $RegistryPathsToLock) {
+foreach ($regKey in ($AdminLockedRegistryPaths + $BrowserReadableRegistryPaths)) {
     if (Test-Path $regKey) {
         $curAcl = Get-Acl -Path $regKey
         $BackupLines += "[REG:$regKey]"
@@ -195,8 +224,21 @@ foreach ($regKey in $RegistryPathsToLock) {
 Set-Content -Path $BackupLog -Value $BackupLines -Encoding UTF8
 Write-Host "Saved existing service SDDLs and registry ACLs to $BackupLog"
 
-foreach ($regKey in $RegistryPathsToLock) {
-    Lock-RegistryKeyAcl -RegPath $regKey
+foreach ($regKey in $AdminLockedRegistryPaths) {
+    Lock-RegistryKeyAcl -RegPath $regKey -AllowUsersRead $false
+}
+foreach ($regKey in $BrowserReadableRegistryPaths) {
+    Lock-RegistryKeyAcl -RegPath $regKey -AllowUsersRead $true
+}
+
+# Lock C:\ProgramData\Blocker\ after writing $BackupLog; keep state.key.dpapi SYSTEM-only
+& icacls $StateDir /setowner "NT AUTHORITY\SYSTEM" | Out-Null
+& icacls $StateDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)R" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls failed for $StateDir" }
+$StateKeyFile = Join-Path $StateDir "state.key.dpapi"
+if (Test-Path $StateKeyFile) {
+    & icacls $StateKeyFile /setowner "NT AUTHORITY\SYSTEM" | Out-Null
+    & icacls $StateKeyFile /inheritance:r /grant:r "SYSTEM:F" | Out-Null
 }
 
 Write-Host "Deadbolt lockdown hardening complete."

@@ -23,7 +23,7 @@ export function buildRestoreUrl(rawUrl: string, currentTimeSecs?: number): strin
     Number.isFinite(currentTimeSecs) &&
     currentTimeSecs >= 1
   ) {
-    const host = u.hostname.toLowerCase();
+    const host = u.hostname.toLowerCase().replace(/\.+$/g, "");
     const isYoutubeHost =
       host === "youtube.com" ||
       host.endsWith(".youtube.com") ||

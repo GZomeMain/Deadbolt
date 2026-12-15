@@ -136,7 +136,7 @@ pub struct SharedServiceState<P: DataProtector> {
     pub state: PersistedState,
     pub store: StateStore<P>,
     pub heartbeat: HeartbeatCoordinator,
-    pub hb_writers: HashMap<u32, mpsc::Sender<HbServerMessage>>,
+    pub hb_writers: HashMap<u32, (u64, mpsc::Sender<HbServerMessage>)>,
     pub unlocks: UnlockCoordinator,
 }
 
@@ -176,9 +176,26 @@ impl<P: DataProtector> SharedServiceState<P> {
             trusted_utc,
             None,
         );
-        for tx in self.hb_writers.values() {
+        for (_conn_id, tx) in self.hb_writers.values() {
             let _ = tx.send(msg.clone());
         }
+    }
+
+    fn persist_or_rollback(
+        &mut self,
+        prev_state: PersistedState,
+        trusted_utc: DateTime<Utc>,
+        now_mono: u64,
+        context: &str,
+    ) -> Result<(), String> {
+        self.state.rules_version += 1;
+        self.state.last_checkpoint_utc = trusted_utc;
+        self.state.last_checkpoint_monotonic_ms = now_mono;
+        if let Err(e) = self.store.save(&self.state) {
+            self.state = prev_state;
+            return Err(format!("{context}: {e}"));
+        }
+        Ok(())
     }
 
     pub fn apply_clock_tick(
@@ -188,8 +205,23 @@ impl<P: DataProtector> SharedServiceState<P> {
         try_sntp: bool,
         active_allowance_ids: &HashSet<String>,
     ) {
-        let tick_out =
-            tracker.tick_with_activity(&mut self.state, clock, try_sntp, active_allowance_ids);
+        let sntp_utc = if try_sntp { clock.query_sntp() } else { None };
+        self.apply_clock_tick_with_sntp(clock, tracker, sntp_utc, active_allowance_ids);
+    }
+
+    pub fn apply_clock_tick_with_sntp(
+        &mut self,
+        clock: &dyn ClockSource,
+        tracker: &mut LockClockTracker,
+        sntp_utc: Option<DateTime<Utc>>,
+        active_allowance_ids: &HashSet<String>,
+    ) {
+        let tick_out = tracker.tick_with_sntp_result(
+            &mut self.state,
+            clock,
+            sntp_utc,
+            active_allowance_ids,
+        );
         let rules_changed = tick_out.lock_expired || tick_out.effective_changed;
         if rules_changed {
             self.state.rules_version += 1;
@@ -245,18 +277,19 @@ impl<P: DataProtector> SharedServiceState<P> {
                         message: e.to_string(),
                     };
                 }
+                let prev_state = self.state.clone();
                 if let Some(idx) = existing_idx {
                     self.state.blocks[idx] = block;
                 } else {
                     self.state.blocks.push(block);
                 }
-                self.state.rules_version += 1;
-                self.state.last_checkpoint_utc = trusted_utc;
-                self.state.last_checkpoint_monotonic_ms = now_mono;
-                if let Err(e) = self.store.save(&self.state) {
-                    return AdminResponse::Error {
-                        message: format!("failed to persist state: {e}"),
-                    };
+                if let Err(message) = self.persist_or_rollback(
+                    prev_state,
+                    trusted_utc,
+                    now_mono,
+                    "failed to persist state",
+                ) {
+                    return AdminResponse::Error { message };
                 }
                 self.broadcast_sync(trusted_utc);
                 AdminResponse::Ok {
@@ -282,14 +315,15 @@ impl<P: DataProtector> SharedServiceState<P> {
                         ),
                     };
                 }
+                let prev_state = self.state.clone();
                 self.state.blocks.remove(idx);
-                self.state.rules_version += 1;
-                self.state.last_checkpoint_utc = trusted_utc;
-                self.state.last_checkpoint_monotonic_ms = now_mono;
-                if let Err(e) = self.store.save(&self.state) {
-                    return AdminResponse::Error {
-                        message: format!("failed to persist state: {e}"),
-                    };
+                if let Err(message) = self.persist_or_rollback(
+                    prev_state,
+                    trusted_utc,
+                    now_mono,
+                    "failed to persist state",
+                ) {
+                    return AdminResponse::Error { message };
                 }
                 self.broadcast_sync(trusted_utc);
                 AdminResponse::Ok {
@@ -306,6 +340,7 @@ impl<P: DataProtector> SharedServiceState<P> {
                         message: "add_seconds must be > 0".to_string(),
                     };
                 }
+                let prev_state = self.state.clone();
                 let Some(block) = self.state.blocks.iter_mut().find(|b| b.id == block_id) else {
                     return AdminResponse::Error {
                         message: format!("block '{block_id}' not found"),
@@ -321,22 +356,24 @@ impl<P: DataProtector> SharedServiceState<P> {
                     | LockType::Schedule { .. }
                     | LockType::Routine { .. } => {
                         if let Err(message) = extend_lock_duration(block, add_seconds) {
+                            self.state = prev_state;
                             return AdminResponse::Error { message };
                         }
                     }
                     LockType::Allowance { .. } => {
+                        self.state = prev_state;
                         return AdminResponse::Error {
                             message: "allowance blocks cannot be extended by seconds".to_string(),
                         };
                     }
                 }
-                self.state.rules_version += 1;
-                self.state.last_checkpoint_utc = trusted_utc;
-                self.state.last_checkpoint_monotonic_ms = now_mono;
-                if let Err(e) = self.store.save(&self.state) {
-                    return AdminResponse::Error {
-                        message: format!("failed to persist extended lock: {e}"),
-                    };
+                if let Err(message) = self.persist_or_rollback(
+                    prev_state,
+                    trusted_utc,
+                    now_mono,
+                    "failed to persist extended lock",
+                ) {
+                    return AdminResponse::Error { message };
                 }
                 self.broadcast_sync(trusted_utc);
                 AdminResponse::Ok {
@@ -380,14 +417,15 @@ impl<P: DataProtector> SharedServiceState<P> {
                 {
                     return AdminResponse::Error { message };
                 }
+                let prev_state = self.state.clone();
                 self.state.blocks[idx].mark_unlocked();
-                self.state.rules_version += 1;
-                self.state.last_checkpoint_utc = trusted_utc;
-                self.state.last_checkpoint_monotonic_ms = now_mono;
-                if let Err(e) = self.store.save(&self.state) {
-                    return AdminResponse::Error {
-                        message: format!("failed to persist unlock state: {e}"),
-                    };
+                if let Err(message) = self.persist_or_rollback(
+                    prev_state,
+                    trusted_utc,
+                    now_mono,
+                    "failed to persist unlock state",
+                ) {
+                    return AdminResponse::Error { message };
                 }
                 self.broadcast_sync(trusted_utc);
                 AdminResponse::Ok {
@@ -409,6 +447,7 @@ impl<P: DataProtector> SharedServiceState<P> {
                         message: "duration_secs must be > 0".to_string(),
                     };
                 }
+                let prev_state = self.state.clone();
                 let Some(block) = self.state.blocks.iter_mut().find(|b| b.id == block_id) else {
                     return AdminResponse::Error {
                         message: format!("block '{block_id}' not found"),
@@ -448,8 +487,15 @@ impl<P: DataProtector> SharedServiceState<P> {
                         }
                         LockType::Schedule { lock_end_utc, .. } => {
                             if let Some(secs) = duration_secs {
-                                *lock_end_utc =
-                                    trusted_utc + chrono::Duration::seconds(secs as i64);
+                                let clamped = secs.min(315_360_000);
+                                if let Some(delta) = i64::try_from(clamped)
+                                    .ok()
+                                    .and_then(chrono::TimeDelta::try_seconds)
+                                {
+                                    *lock_end_utc = trusted_utc
+                                        .checked_add_signed(delta)
+                                        .unwrap_or(*lock_end_utc);
+                                }
                             } else if *lock_end_utc <= trusted_utc {
                                 *lock_end_utc = trusted_utc + chrono::Duration::hours(24);
                             }
@@ -481,13 +527,13 @@ impl<P: DataProtector> SharedServiceState<P> {
                     format!("started block '{block_id}'")
                 };
 
-                self.state.rules_version += 1;
-                self.state.last_checkpoint_utc = trusted_utc;
-                self.state.last_checkpoint_monotonic_ms = now_mono;
-                if let Err(e) = self.store.save(&self.state) {
-                    return AdminResponse::Error {
-                        message: format!("failed to persist started block: {e}"),
-                    };
+                if let Err(message) = self.persist_or_rollback(
+                    prev_state,
+                    trusted_utc,
+                    now_mono,
+                    "failed to persist started block",
+                ) {
+                    return AdminResponse::Error { message };
                 }
                 self.broadcast_sync(trusted_utc);
                 AdminResponse::Ok {
@@ -532,7 +578,7 @@ impl<P: DataProtector> SharedServiceState<P> {
                 let want_home = block_home_feed.unwrap_or(clean_domains.is_empty());
                 let want_taskmgr = block_taskmgr.unwrap_or(true);
                 const QUICK_LOCK_ID: &str = "quick-lock";
-
+                let prev_state = self.state.clone();
                 let existing_idx = self
                     .state
                     .blocks
@@ -619,13 +665,13 @@ impl<P: DataProtector> SharedServiceState<P> {
                     format!("started quick lock for {duration_secs}s")
                 };
 
-                self.state.rules_version += 1;
-                self.state.last_checkpoint_utc = trusted_utc;
-                self.state.last_checkpoint_monotonic_ms = now_mono;
-                if let Err(e) = self.store.save(&self.state) {
-                    return AdminResponse::Error {
-                        message: format!("failed to persist quick lock: {e}"),
-                    };
+                if let Err(message) = self.persist_or_rollback(
+                    prev_state,
+                    trusted_utc,
+                    now_mono,
+                    "failed to persist quick lock",
+                ) {
+                    return AdminResponse::Error { message };
                 }
                 self.broadcast_sync(trusted_utc);
                 AdminResponse::Ok {
@@ -638,22 +684,34 @@ impl<P: DataProtector> SharedServiceState<P> {
 }
 
 fn extend_lock_duration(block: &mut BlockProfile, add_seconds: u64) -> Result<(), String> {
+    const MAX_EXTEND_SECS: u64 = 315_360_000; // 10 years
+    let capped = add_seconds.min(MAX_EXTEND_SECS);
     match &mut block.lock_type {
         LockType::Timer {
             remaining_monotonic_secs,
         } => {
-            *remaining_monotonic_secs = remaining_monotonic_secs.saturating_add(add_seconds);
+            *remaining_monotonic_secs = remaining_monotonic_secs
+                .saturating_add(capped)
+                .min(MAX_EXTEND_SECS);
             Ok(())
         }
         LockType::Schedule { lock_end_utc, .. } => {
-            *lock_end_utc += chrono::Duration::seconds(add_seconds as i64);
+            let delta = i64::try_from(capped)
+                .ok()
+                .and_then(chrono::TimeDelta::try_seconds)
+                .ok_or_else(|| "extension duration out of range".to_string())?;
+            *lock_end_utc = lock_end_utc
+                .checked_add_signed(delta)
+                .ok_or_else(|| "schedule end timestamp overflow".to_string())?;
             Ok(())
         }
         LockType::Routine {
             phase_remaining_secs,
             ..
         } => {
-            *phase_remaining_secs = phase_remaining_secs.saturating_add(add_seconds);
+            *phase_remaining_secs = phase_remaining_secs
+                .saturating_add(capped)
+                .min(MAX_EXTEND_SECS);
             Ok(())
         }
         LockType::Allowance { .. } => {
@@ -785,8 +843,14 @@ pub fn run_admin_pipe_server<P: DataProtector + 'static>(
     clock: Arc<dyn ClockSource>,
     stop_flag: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    let mut first_instance = true;
     while !stop_flag.load(Ordering::Acquire) {
-        let mut stream = WinPipeStream::create_server(pipe_name)?;
+        let mut stream = if first_instance {
+            first_instance = false;
+            WinPipeStream::create_first_server(pipe_name)?
+        } else {
+            WinPipeStream::create_server(pipe_name)?
+        };
         match stream.accept_until(&stop_flag) {
             Ok(AcceptOutcome::Connected) => {}
             Ok(AcceptOutcome::Stopped) => break,
@@ -800,8 +864,16 @@ pub fn run_admin_pipe_server<P: DataProtector + 'static>(
         std::thread::spawn(move || {
             match read_frame::<_, AdminRequest>(&mut stream) {
                 Ok(req) => {
-                    let resp = {
-                        let mut guard = shared_ref.lock().unwrap();
+                    let resp = if let AdminRequest::GetActivityLog { limit } = req {
+                        let capped = if limit == 0 { 100 } else { limit.min(500) };
+                        let entries = read_recent_activity_log(
+                            Path::new(ENFORCER_LOG_PATH),
+                            Path::new(ENFORCER_LOG_ROTATED_PATH),
+                            capped,
+                        );
+                        AdminResponse::ActivityLog { entries }
+                    } else {
+                        let mut guard = shared_ref.lock().unwrap_or_else(|e| e.into_inner());
                         let (ref mut svc_state, ref mut tracker) = *guard;
                         svc_state.handle_admin_request(req, clock_ref.as_ref(), tracker)
                     };
@@ -831,8 +903,15 @@ pub fn run_heartbeat_pipe_server<P: DataProtector + 'static>(
     verifier: Arc<dyn PipeClientVerifier>,
     stop_flag: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    let mut first_hb_instance = true;
+    let mut next_conn_id: u64 = 1;
     while !stop_flag.load(Ordering::Acquire) {
-        let mut stream = WinPipeStream::create_server(pipe_name)?;
+        let mut stream = if first_hb_instance {
+            first_hb_instance = false;
+            WinPipeStream::create_first_server(pipe_name)?
+        } else {
+            WinPipeStream::create_server(pipe_name)?
+        };
         match stream.accept_until(&stop_flag) {
             Ok(AcceptOutcome::Connected) => {}
             Ok(AcceptOutcome::Stopped) => break,
@@ -844,7 +923,7 @@ pub fn run_heartbeat_pipe_server<P: DataProtector + 'static>(
             }
         }
 
-        let Some(client_pid) = query_pipe_client_pid(stream.raw_handle()) else {
+        let Some(client_pid) = (unsafe { query_pipe_client_pid(stream.raw_handle()) }) else {
             crate::heartbeat::log_hb_debug("[BlockerHB] GetNamedPipeClientProcessId failed");
             continue;
         };
@@ -858,6 +937,8 @@ pub fn run_heartbeat_pipe_server<P: DataProtector + 'static>(
         let shared_ref = Arc::clone(&shared);
         let clock_ref = Arc::clone(&clock);
         let conn_stop = Arc::clone(&stop_flag);
+        let conn_id = next_conn_id;
+        next_conn_id = next_conn_id.wrapping_add(1);
         let (tx, rx) = mpsc::channel::<HbServerMessage>();
 
         std::thread::spawn(move || {
@@ -886,7 +967,7 @@ pub fn run_heartbeat_pipe_server<P: DataProtector + 'static>(
                         Ok(client_msg) => {
                             let now_mono = clock_ref.monotonic_ms();
                             let (root_pid, replies) = {
-                                let mut guard = shared_ref.lock().unwrap();
+                                let mut guard = shared_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 let (ref mut svc_state, ref tracker) = *guard;
                                 let trusted_utc = tracker.trusted_utc();
                                 let effective_rule = svc_state.effective_rule(trusted_utc);
@@ -902,7 +983,7 @@ pub fn run_heartbeat_pipe_server<P: DataProtector + 'static>(
                                         trusted_utc,
                                     );
                                 if pid != 0 {
-                                    svc_state.hb_writers.insert(pid, tx.clone());
+                                    svc_state.hb_writers.insert(pid, (conn_id, tx.clone()));
                                     bound_root_pid = Some(pid);
                                 }
                                 (pid, replies)
@@ -943,9 +1024,17 @@ pub fn run_heartbeat_pipe_server<P: DataProtector + 'static>(
             }
 
             if let Some(pid) = bound_root_pid {
-                let mut guard = shared_ref.lock().unwrap();
-                guard.0.hb_writers.remove(&pid);
-                guard.0.heartbeat.on_disconnect(pid);
+                let mut guard = shared_ref.lock().unwrap_or_else(|e| e.into_inner());
+                let is_owner = guard
+                    .0
+                    .hb_writers
+                    .get(&pid)
+                    .map(|(cid, _)| *cid == conn_id)
+                    .unwrap_or(false);
+                if is_owner {
+                    guard.0.hb_writers.remove(&pid);
+                    guard.0.heartbeat.on_disconnect(pid);
+                }
             }
         });
     }
@@ -1089,7 +1178,7 @@ mod tests {
         let mut tracker = LockClockTracker::new(&clock);
         let (tx, rx) = mpsc::channel();
         let mut hb_writers = HashMap::new();
-        hb_writers.insert(4242, tx);
+        hb_writers.insert(4242, (1, tx));
 
         let mut svc_state = SharedServiceState {
             state,
@@ -1453,7 +1542,7 @@ mod tests {
         let mut tracker = LockClockTracker::new(&clock);
         let (tx, rx) = mpsc::channel();
         let mut hb_writers = HashMap::new();
-        hb_writers.insert(9001, tx);
+        hb_writers.insert(9001, (1, tx));
 
         let mut svc_state = SharedServiceState {
             state,

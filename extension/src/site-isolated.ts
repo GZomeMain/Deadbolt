@@ -93,15 +93,15 @@ function enforceWebsiteBlock(reason: string): void {
     }
   });
 
-  if (window.self !== window.top) {
-    renderBlockedIframeDom("Deadbolt Blocked Site", reason);
-    return;
-  }
-
   try {
     window.stop();
   } catch {
     // Ignore
+  }
+
+  if (window.self !== window.top) {
+    renderBlockedIframeDom("Deadbolt Blocked Site", reason);
+    return;
   }
   const target = new URL(api.runtime.getURL("blocked.html"));
   target.searchParams.set("reason", reason);
@@ -136,6 +136,12 @@ api.storage.onChanged.addListener((changes, area) => {
     cachedRule = (changes.activeRule.newValue as EffectiveRule | null) ?? null;
   }
   evaluatePage();
+});
+
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) {
+    void evaluatePage();
+  }
 });
 
 ensureSiteMainInjected();

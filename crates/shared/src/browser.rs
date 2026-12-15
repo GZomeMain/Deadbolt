@@ -169,11 +169,23 @@ pub fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
                 }
             }
             '\\' => {
-                if chars.peek() == Some(&'"') {
-                    current.push('"');
+                let mut slash_count = 1usize;
+                while chars.peek() == Some(&'\\') {
                     chars.next();
+                    slash_count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..(slash_count / 2) {
+                        current.push('\\');
+                    }
+                    if slash_count % 2 == 1 {
+                        current.push('"');
+                        chars.next();
+                    }
                 } else {
-                    current.push('\\');
+                    for _ in 0..slash_count {
+                        current.push('\\');
+                    }
                 }
             }
             _ => current.push(c),
@@ -183,6 +195,16 @@ pub fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+fn normalize_cli_flag(lower: &str) -> String {
+    if let Some(rest) = lower.strip_prefix('/') {
+        format!("--{rest}")
+    } else if lower.starts_with('-') && !lower.starts_with("--") {
+        format!("-{lower}")
+    } else {
+        lower.to_string()
+    }
 }
 
 /// Detects bypass CLI flags on Chromium or Gecko browsers.
@@ -202,6 +224,7 @@ pub fn detect_bypass_flags(
     while i < args.len() {
         let arg = &args[i];
         let lower = arg.to_ascii_lowercase();
+        let norm_flag = normalize_cli_flag(&lower);
 
         match engine {
             BrowserEngine::Chromium => {
@@ -212,13 +235,16 @@ pub fn detect_bypass_flags(
                     "--tor",
                     "--disable-extensions",
                     "--load-extension",
+                    "--profile-directory",
+                    "--remote-debugging-port",
+                    "--headless",
                 ];
                 for flag in CHROMIUM_FLAGS {
-                    if lower == *flag || lower.starts_with(&format!("{flag}=")) {
+                    if norm_flag == *flag || norm_flag.starts_with(&format!("{flag}=")) {
                         return Some(arg.clone());
                     }
                 }
-                if lower == "--user-data-dir" || lower.starts_with("--user-data-dir=") {
+                if norm_flag == "--user-data-dir" || norm_flag.starts_with("--user-data-dir=") {
                     let dir_val = if let Some((_, val)) = arg.split_once('=') {
                         Some(val.to_string())
                     } else {
@@ -245,18 +271,15 @@ pub fn detect_bypass_flags(
             }
             BrowserEngine::Gecko => {
                 const GECKO_FLAGS: &[&str] = &[
-                    "-private",
-                    "-private-window",
+                    "--private",
                     "--private-window",
-                    "-safe-mode",
                     "--safe-mode",
-                    "-p",
+                    "--p",
                     "--profile",
-                    "-profile",
                     "--allow-downgrade",
                 ];
                 for flag in GECKO_FLAGS {
-                    if lower == *flag || lower.starts_with(&format!("{flag}=")) {
+                    if norm_flag == *flag || norm_flag.starts_with(&format!("{flag}=")) {
                         return Some(arg.clone());
                     }
                 }
@@ -344,10 +367,13 @@ pub fn is_exempt_renderer(proc_info: &ProcessInfo, exemptions: &[ExemptRenderer]
     false
 }
 
-/// Checks if a process is `tor*.exe` or `brave_vpn*` (always blocked when Brave is locked).
+/// Checks if a process is a Brave Tor/VPN companion (always blocked when Brave/web is locked).
 pub fn is_brave_companion_bypass(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
-    (lower.starts_with("tor") && lower.ends_with(".exe")) || lower.starts_with("brave_vpn")
+    matches!(
+        lower.as_str(),
+        "tor.exe" | "tor-gencert.exe" | "snowflake-client.exe" | "obfs4proxy.exe"
+    ) || lower.starts_with("brave_vpn")
 }
 
 #[cfg(test)]

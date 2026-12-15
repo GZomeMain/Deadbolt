@@ -18,6 +18,7 @@ let ruleLoaded = false;
 let handleToChannelId: Record<string, string> = {};
 let currentChannelId: string | null = null;
 let currentHandle: string | null = null;
+let currentIsLive = false;
 let currentUrl = location.href;
 let currentVideoId: string | null = extractVideoIdFromUrl(location.href);
 let mediaGuardActive = true;
@@ -167,6 +168,7 @@ function evaluateCurrentPage(): void {
     channelId: currentChannelId,
     handle: currentHandle,
     handleToChannelId,
+    isLive: currentIsLive,
   });
 }
 
@@ -196,6 +198,7 @@ window.addEventListener("message", (event) => {
     videoId?: string | null;
     channelId: string | null;
     handle: string | null;
+    isLive?: boolean;
   };
 
   const msgUrl = msg.url || location.href;
@@ -206,6 +209,7 @@ window.addEventListener("message", (event) => {
     currentVideoId = msgVideoId;
     currentChannelId = null;
     currentHandle = null;
+    currentIsLive = false;
     guard.resetForNavigation();
     ensurePrehideStyle();
     silenceAndClearVideos(false);
@@ -224,7 +228,12 @@ window.addEventListener("message", (event) => {
     currentVideoId = msgVideoId;
     currentChannelId = null;
     currentHandle = null;
+    currentIsLive = false;
     guard.resetForNavigation();
+  }
+
+  if (msg.isLive) {
+    currentIsLive = true;
   }
 
   if (isValidChannelId(msg.channelId)) {

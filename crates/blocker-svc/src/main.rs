@@ -157,8 +157,8 @@ fn load_initial_state<P: shared::os::DataProtector>(
 fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
     let clock: Arc<dyn ClockSource> = Arc::new(WinClockSource);
     let store = StateStore::new(STATE_FILE, STATE_KEY_FILE, WinDpapiProtector);
-    let initial_state = load_initial_state(&store, clock.as_ref());
-    let tracker = LockClockTracker::new(clock.as_ref());
+    let mut initial_state = load_initial_state(&store, clock.as_ref());
+    let tracker = LockClockTracker::from_persisted(clock.as_ref(), &mut initial_state);
 
     let shared = Arc::new(Mutex::new((
         SharedServiceState {
@@ -199,6 +199,7 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
     let self_exe = std::env::current_exe().ok();
     let mut last_sntp_check = Instant::now() - Duration::from_secs(300);
     let mut last_session_check = Instant::now() - Duration::from_secs(2);
+    let mut prev_loop_mono_ms = clock.monotonic_ms();
 
     while !stop_flag.load(Ordering::SeqCst) {
         if is_service_mode && last_session_check.elapsed() >= Duration::from_secs(2) {
@@ -219,11 +220,19 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
         if try_sntp {
             last_sntp_check = Instant::now();
         }
+        // Perform blocking SNTP network I/O outside `shared` mutex.
+        let sntp_utc = if try_sntp { clock.query_sntp() } else { None };
 
         let now_mono = clock.monotonic_ms();
+        let wake_jumped = now_mono.saturating_sub(prev_loop_mono_ms) > 5_000;
+        prev_loop_mono_ms = now_mono;
+
         let (has_active_or_allowance, blocks_snapshot, yt_active, active_hosts) = {
-            let guard = shared.lock().unwrap();
-            let (ref svc_state, _) = *guard;
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let (ref mut svc_state, _) = *guard;
+            if wake_jumped {
+                svc_state.heartbeat.on_system_wake(now_mono);
+            }
             let any_enabled = svc_state.state.fail_closed_tamper
                 || svc_state.state.blocks.iter().any(|b| b.enabled);
             let yt_active = svc_state.heartbeat.any_youtube_active(now_mono);
@@ -241,10 +250,10 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
         };
 
         let snapshot = if has_active_or_allowance {
-            match (proc_enum.enumerate_processes(), win_enum.enumerate_windows()) {
-                (Ok(procs), Ok(wins)) => Some((procs, wins)),
-                _ => None,
-            }
+            proc_enum
+                .enumerate_processes()
+                .ok()
+                .map(|procs| (procs, win_enum.enumerate_windows().unwrap_or_default()))
         } else {
             None
         };
@@ -256,12 +265,12 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
         };
 
         let effective_rule = {
-            let mut guard = shared.lock().unwrap();
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             let (ref mut svc_state, ref mut clock_tracker) = *guard;
-            svc_state.apply_clock_tick(
+            svc_state.apply_clock_tick_with_sntp(
                 clock.as_ref(),
                 clock_tracker,
-                try_sntp,
+                sntp_utc,
                 &active_allowances,
             );
 
@@ -270,7 +279,7 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
                 .heartbeat
                 .next_pings(now_mono, svc_state.state.rules_version);
             for (pid, ping_msg) in pings {
-                if let Some(tx) = svc_state.hb_writers.get(&pid) {
+                if let Some((_conn_id, tx)) = svc_state.hb_writers.get(&pid) {
                     let _ = tx.send(ping_msg);
                 }
             }
@@ -282,7 +291,7 @@ fn run_core_loop(stop_flag: Arc<AtomicBool>, is_service_mode: bool) {
             if let Some((procs, wins)) = snapshot {
                 let mut actions = evaluate_enforcement(&effective_rule, &procs, &wins, self_pid);
                 let hb_actions = {
-                    let mut guard = shared.lock().unwrap();
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     guard
                         .0
                         .heartbeat

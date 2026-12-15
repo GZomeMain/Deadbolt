@@ -277,8 +277,11 @@ pub fn identify_known_browser(proc_info: &ProcessInfo) -> Option<BrowserSignatur
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase());
 
-    // WebView2 is an embedded host control, never a standalone browser.
-    if exe_lower == "msedgewebview2.exe" || orig_lower.as_deref() == Some("msedgewebview2.exe") {
+    // WebView2 is an embedded host control when inside EdgeWebView install dir, never a standalone browser.
+    let path_lower = proc_info.full_path.to_ascii_lowercase();
+    if (exe_lower == "msedgewebview2.exe" || orig_lower.as_deref() == Some("msedgewebview2.exe"))
+        && path_lower.contains(r"\microsoft\edgewebview\")
+    {
         return None;
     }
 
@@ -452,33 +455,6 @@ pub fn evaluate_enforcement(
             continue;
         }
 
-        // Protect Electron/Chromium GPU, utility, and crashpad-handler child processes
-        // unless their root parent executable is explicitly listed in `blocked_exes`.
-        if proc_info
-            .cmdline
-            .as_deref()
-            .is_some_and(is_protected_chromium_child)
-        {
-            let root = find_app_root_parent(proc_info, &by_pid);
-            if matches_blocked_exe(root, &blocked_exes_lower)
-                || matches_blocked_exe(proc_info, &blocked_exes_lower)
-            {
-                let reason = if root.pid != proc_info.pid && matches_blocked_exe(root, &blocked_exes_lower) {
-                    format!("root parent '{}' matched blocked_exes", root.exe_name)
-                } else {
-                    "matched blocked_exes".to_string()
-                };
-                terminated_pids.insert(proc_info.pid);
-                actions.push(EnforcementAction::TerminateProcess {
-                    pid: proc_info.pid,
-                    exe: proc_info.exe_name.clone(),
-                    full_path: proc_info.full_path.clone(),
-                    reason,
-                });
-            }
-            continue;
-        }
-
         // 1. Direct blocked_exes match (by exe name OR PE OriginalFilename)
         if matches_blocked_exe(proc_info, &blocked_exes_lower) {
             terminated_pids.insert(proc_info.pid);
@@ -548,6 +524,35 @@ pub fn evaluate_enforcement(
                     }
                 }
             }
+            continue;
+        }
+
+        // 4. Protect non-browser Electron/Chromium GPU, utility, and crashpad-handler child processes
+        // unless their root parent executable is explicitly listed in `blocked_exes`.
+        if proc_info
+            .cmdline
+            .as_deref()
+            .is_some_and(is_protected_chromium_child)
+        {
+            let root = find_app_root_parent(proc_info, &by_pid);
+            if matches_blocked_exe(root, &blocked_exes_lower)
+                || matches_blocked_exe(proc_info, &blocked_exes_lower)
+            {
+                let reason =
+                    if root.pid != proc_info.pid && matches_blocked_exe(root, &blocked_exes_lower) {
+                        format!("root parent '{}' matched blocked_exes", root.exe_name)
+                    } else {
+                        "matched blocked_exes".to_string()
+                    };
+                terminated_pids.insert(proc_info.pid);
+                actions.push(EnforcementAction::TerminateProcess {
+                    pid: proc_info.pid,
+                    exe: proc_info.exe_name.clone(),
+                    full_path: proc_info.full_path.clone(),
+                    reason,
+                });
+            }
+            continue;
         }
     }
 
@@ -562,6 +567,13 @@ pub fn evaluate_enforcement(
     if !blocked_titles_lower.is_empty() || rule.block_pip {
         for win in windows {
             if win.pid == self_pid || terminated_pids.contains(&win.pid) {
+                continue;
+            }
+            if by_pid
+                .get(&win.pid)
+                .map(|p| p.exe_name.eq_ignore_ascii_case("blocker-ui.exe"))
+                .unwrap_or(false)
+            {
                 continue;
             }
             let title_lower = win.title.to_ascii_lowercase();

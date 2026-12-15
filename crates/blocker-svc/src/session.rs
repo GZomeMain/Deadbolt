@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::enforcer::{evaluate_enforcement, execute_actions};
 use crate::ipc::WinPipeStream;
-use crate::win_os::{WinProcessTerminator, WinWindowEnumerator};
+use crate::win_os::{WinProcessEnumerator, WinProcessTerminator, WinWindowEnumerator};
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -43,6 +43,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 /// Runs in Session 1+ (WinSta0\Default) so `EnumWindows` can inspect visible interactive windows
 /// and issue `WM_CLOSE` when `blocker-svc` (Session 0) enforces `blocked_window_titles`.
 pub fn run_session_agent_loop(stop_flag: Arc<AtomicBool>) {
+    let proc_enum = WinProcessEnumerator::new();
     let win_enum = WinWindowEnumerator;
     let terminator = WinProcessTerminator;
     let self_pid = std::process::id();
@@ -54,10 +55,14 @@ pub fn run_session_agent_loop(stop_flag: Arc<AtomicBool>) {
                     read_frame::<_, AdminResponse>(&mut stream)
                 {
                     let eff = status.effective_rule;
-                    if eff.is_locked() && !eff.blocked_window_titles.is_empty() {
+                    if eff.is_locked() && (!eff.blocked_window_titles.is_empty() || eff.block_pip) {
                         if let Ok(wins) = win_enum.enumerate_windows() {
-                            // Only evaluate window titles in the session agent
-                            let actions = evaluate_enforcement(&eff, &[], &wins, self_pid);
+                            let procs = if eff.block_pip {
+                                proc_enum.enumerate_processes().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let actions = evaluate_enforcement(&eff, &procs, &wins, self_pid);
                             execute_actions(&terminator, &actions);
                         }
                     }
@@ -105,7 +110,9 @@ impl SessionSupervisor {
         Ok(Self { job_handle })
     }
 
-    pub fn spawn_session_agent(&self, self_exe: &Path, primary_token: HANDLE) -> io::Result<()> {
+    /// # Safety
+    /// `primary_token` must be a valid primary token handle from `DuplicateTokenEx`.
+    pub unsafe fn spawn_session_agent(&self, self_exe: &Path, primary_token: HANDLE) -> io::Result<()> {
         let mut desktop = to_wide_null(r"winsta0\default");
         let mut cmdline = to_wide_null(&format!("\"{}\" --session-agent", self_exe.display()));
 
@@ -181,8 +188,10 @@ pub fn ensure_session_agent_running(self_exe: &Path, proc_enum: &dyn ProcessEnum
         Err(_) => return,
     };
 
+    let expected_exe = self_exe.to_string_lossy();
     let already_running = procs.iter().any(|p| {
         p.exe_name.eq_ignore_ascii_case("blocker-svc.exe")
+            && p.full_path.eq_ignore_ascii_case(&expected_exe)
             && p.cmdline
                 .as_deref()
                 .map(|c| c.contains("--session-agent"))
@@ -225,7 +234,7 @@ pub fn ensure_session_agent_running(self_exe: &Path, proc_enum: &dyn ProcessEnum
             }
         }
         if let Some(sup) = guard.as_ref() {
-            let _ = sup.spawn_session_agent(self_exe, primary_token);
+            let _ = unsafe { sup.spawn_session_agent(self_exe, primary_token) };
         }
     }
 

@@ -18,6 +18,7 @@ import {
   normalizeDomain,
 } from "../src/shared/rules.ts";
 import {
+  extractChannelInfo,
   extractFromNavigateDetail,
   extractVideoIdFromUrl,
 } from "../src/shared/yt-extractor.ts";
@@ -35,6 +36,7 @@ test("manifest.json validation across chromium-mv3, chromium-mv2, and gecko-mv2"
     fs.readFileSync(path.join(distDir, "chromium-mv3", "manifest.json"), "utf8")
   );
   assert.equal(mv3.manifest_version, 3);
+  assert.ok(mv3.permissions.includes("alarms"));
   assert.equal(mv3.background.service_worker, "background.js");
   assert.ok(mv3.key && mv3.key.length > 100);
   assert.equal(mv3.content_scripts[0].world, "MAIN");
@@ -905,4 +907,190 @@ test("FailClosedGuard defers 2-second timeout while tab is hidden (MMB backgroun
   guard.evaluate(ALLOWLIST_RULE, ctx);
   assert.equal(clearedCount, 1);
   assert.equal(scheduledCb, null);
+});
+
+test("Website normalization handles IDN, IPv6, user:pass@, IP literal matching, view-source/blob/filesystem, and expanded admin URLs", () => {
+  assert.equal(normalizeDomain("bücher.example"), "xn--bcher-kva.example");
+  assert.equal(
+    normalizeDomain("https://alice:secret@www.münchen.de:8443/path?x=1"),
+    "xn--mnchen-3ya.de"
+  );
+  assert.equal(normalizeDomain("[::1]:8080/admin"), "[::1]");
+  assert.equal(normalizeDomain("::1"), "[::1]");
+  assert.equal(normalizeDomain("https://user:pass@reddit.com:443/r/rust"), "reddit.com");
+
+  // IP literals must not match subdomains via endsWith("." + d)
+  assert.equal(hostMatchesDomain("127.0.0.1", "127.0.0.1"), true);
+  assert.equal(hostMatchesDomain("evil.127.0.0.1", "127.0.0.1"), false);
+  assert.equal(hostMatchesDomain("[::1]", "[::1]"), true);
+  assert.equal(hostMatchesDomain("evil.[::1]", "[::1]"), false);
+
+  const blocklist = { mode: "blocklist", domains: ["reddit.com"] };
+  assert.equal(
+    evaluateWebsiteAccess(blocklist, "view-source:https://reddit.com/r/rust").action,
+    "block"
+  );
+  assert.equal(
+    evaluateWebsiteAccess(blocklist, "blob:https://reddit.com/550e8400-e29b-41d4-a716-446655440000")
+      .action,
+    "block"
+  );
+  assert.equal(
+    evaluateWebsiteAccess(blocklist, "filesystem:https://reddit.com/temporary/file.txt").action,
+    "block"
+  );
+
+  const allowlist = { mode: "allowlist", domains: ["docs.rs"] };
+  assert.equal(
+    evaluateWebsiteAccess(allowlist, "blob:https://docs.rs/550e8400-e29b-41d4-a716-446655440000")
+      .action,
+    "allow"
+  );
+  assert.equal(
+    evaluateWebsiteAccess(allowlist, "data:text/html,<h1>bypass</h1>").action,
+    "block"
+  );
+  assert.equal(
+    evaluateWebsiteAccess(allowlist, "blob:null/550e8400-e29b-41d4-a716-446655440000").action,
+    "block"
+  );
+  assert.equal(
+    evaluateWebsiteAccess(allowlist, "filesystem:null/temporary/file.txt").action,
+    "block"
+  );
+
+  for (const adminUrl of [
+    "about:debugging",
+    "about:profiles",
+    "about:policies",
+    "chrome://inspect",
+    "thorium://extensions",
+    "vivaldi://policy",
+    "opera://policy",
+    "view-source:about:config",
+  ]) {
+    assert.equal(isRestrictedSettingsUrl(adminUrl), true, `expected ${adminUrl} to be restricted`);
+  }
+});
+
+test("YouTube hardening: trailing dots, /c/ & /user/ classification, pageHeaderRenderer, isLive, and FailClosedGuard fresh context", () => {
+  // Trailing dots in classifyYoutubeUrl and buildRestoreUrl
+  assert.equal(
+    classifyYoutubeUrl("https://www.youtube.com./embed/dQw4w9WgXcQ").isEmbed,
+    true
+  );
+  assert.equal(
+    buildRestoreUrl("https://www.youtube.com./watch?v=dQw4w9WgXcQ", 42),
+    "https://www.youtube.com./watch?v=dQw4w9WgXcQ&t=42s"
+  );
+
+  // /c/<name> and /user/<name> require canonical UC... resolution instead of "other"
+  assert.equal(classifyYoutubeUrl("https://www.youtube.com/c/SomeChannel").pageType, "channel");
+  assert.equal(classifyYoutubeUrl("https://www.youtube.com/user/SomeUser").pageType, "channel");
+  assert.equal(
+    evaluateYoutubeAccess(ALLOWLIST_RULE, { url: "https://www.youtube.com/c/SomeChannel" }).action,
+    "pending"
+  );
+
+  // pageHeaderRenderer extraction
+  const fromPageHeader = extractChannelInfo({
+    header: {
+      pageHeaderRenderer: {
+        content: {
+          pageHeaderViewModel: {
+            metadata: {
+              contentMetadataViewModel: {
+                metadataRows: [
+                  { metadataParts: [{ text: { content: "@AllowedChan" } }] },
+                ],
+              },
+            },
+            title: {
+              dynamicTextViewModel: {
+                rendererContext: {
+                  commandContext: {
+                    onTap: {
+                      innertubeCommand: {
+                        browseEndpoint: {
+                          browseId: "UC_allowed_channel_123456",
+                          canonicalBaseUrl: "/@allowedchan",
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(fromPageHeader.channelId, "UC_allowed_channel_123456");
+  assert.equal(fromPageHeader.handle, "@allowedchan");
+
+  // isLive extraction from videoDetails.isLive and microformat.liveBroadcastDetails.isLiveNow
+  assert.equal(
+    extractChannelInfo({ videoDetails: { videoId: "v1", isLive: true } }).isLive,
+    true
+  );
+  assert.equal(
+    extractChannelInfo({
+      microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true } } },
+    }).isLive,
+    true
+  );
+
+  // block_live blocks /watch with isLive=true, /@handle/live, and /channel/UC.../live
+  const liveRule = { ...ALLOWLIST_RULE, block_live: true };
+  assert.equal(
+    evaluateYoutubeAccess(liveRule, {
+      url: "https://www.youtube.com/watch?v=live123",
+      channelId: "UC_allowed_channel_123456",
+      isLive: true,
+    }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(liveRule, {
+      url: "https://www.youtube.com/@allowedchan/live",
+      handleToChannelId: { "@allowedchan": "UC_allowed_channel_123456" },
+    }).action,
+    "block"
+  );
+  assert.equal(
+    evaluateYoutubeAccess(liveRule, {
+      url: "https://www.youtube.com/channel/UC_allowed_channel_123456/live",
+    }).action,
+    "block"
+  );
+
+  // FailClosedGuard 2s timeout evaluates freshest rule/ctx
+  let scheduledCb = null;
+  let blockedReason = null;
+  const guard = new FailClosedGuard({
+    isHidden: () => false,
+    timerHost: {
+      setTimeout(cb) {
+        scheduledCb = cb;
+        return 7;
+      },
+      clearTimeout() {
+        scheduledCb = null;
+      },
+    },
+    onPending: () => {},
+    onAllow: () => {},
+    onBlock: (reason) => {
+      blockedReason = reason;
+    },
+  });
+
+  const shortsAllowRule = { ...ALLOWLIST_RULE, block_shorts: false };
+  guard.evaluate(shortsAllowRule, { url: "https://www.youtube.com/watch?v=abc", channelId: null });
+  // Update context while timer is still pending
+  guard.evaluate(shortsAllowRule, { url: "https://www.youtube.com/shorts/xyz", channelId: null });
+  assert.equal(typeof scheduledCb, "function");
+  scheduledCb();
+  assert.match(blockedReason, /on shorts$/);
 });

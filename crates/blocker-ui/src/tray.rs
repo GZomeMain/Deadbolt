@@ -24,10 +24,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DispatchMessageW, EnumThreadWindows, FindWindowW, GetCursorPos, GetMessageW,
     GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CW_USEDEFAULT, GW_OWNER, HICON, ICONINFO, MB_ICONINFORMATION, MF_SEPARATOR,
-    MF_STRING, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GW_OWNER, HICON, ICONINFO,
+    MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 
 #[link(name = "user32")]
@@ -52,6 +53,7 @@ const SINGLE_INSTANCE_SHOW_EVENT: &str = r"Local\DeadboltUiShowWindowEvent";
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static TRAY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "system" fn enum_thread_wnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let tray_hwnd = TRAY_HWND_RAW.load(Ordering::Relaxed) as HWND;
@@ -160,6 +162,30 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// Checks whether another `blocker-ui` instance is already running; if so, signals
+/// its wakeup event and returns `true` so this process can exit before spawning a tray icon.
+pub fn signal_if_already_running() -> bool {
+    let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
+    let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+    if mutex.is_null() {
+        return false;
+    }
+    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    unsafe { CloseHandle(mutex) };
+    if already {
+        let ev_name = to_wide_null(SINGLE_INSTANCE_SHOW_EVENT);
+        let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr()) };
+        if !ev.is_null() {
+            unsafe {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Ensures only one `blocker-ui` instance runs. If another instance is already running,
@@ -406,6 +432,7 @@ fn show_context_menu(hwnd: HWND) {
             hwnd,
             null(),
         );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
 }
@@ -495,7 +522,22 @@ unsafe extern "system" fn tray_wnd_proc(
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        other => {
+            let taskbar_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if taskbar_msg != 0 && other == taskbar_msg {
+                if let Ok(guard) = TRAY_STATE.lock() {
+                    if let Some(st) = guard.as_ref() {
+                        let mut nid = base_nid(hwnd, st.hicon_raw as HICON);
+                        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                        copy_wide_slice(&mut nid.szTip, "Deadbolt");
+                        Shell_NotifyIconW(NIM_ADD, &nid);
+                    }
+                }
+                0
+            } else {
+                DefWindowProcW(hwnd, other, wparam, lparam)
+            }
+        }
     }
 }
 
@@ -544,6 +586,8 @@ fn run_tray_thread(
     }
 
     let hicon = create_deadbolt_hicon();
+    let taskbar_msg = unsafe { RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr()) };
+    WM_TASKBAR_CREATED.store(taskbar_msg, Ordering::Relaxed);
     {
         let mut guard = TRAY_STATE.lock().unwrap();
         *guard = Some(TrayThreadState {

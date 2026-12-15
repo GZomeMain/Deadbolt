@@ -266,6 +266,9 @@ pub struct DeadboltApp {
 
 impl DeadboltApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        if crate::tray::signal_if_already_running() {
+            std::process::exit(0);
+        }
         let tray = TrayController::spawn(cc.egui_ctx.clone());
         let Some(single_instance) = acquire_single_instance(&cc.egui_ctx, tray.action_sender())
         else {
@@ -394,7 +397,7 @@ impl DeadboltApp {
         self.service_status
             .as_ref()
             .map(|s| s.locked || s.fail_closed_tamper)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     fn set_zoom(&mut self, ctx: &egui::Context, next_zoom: f32) {
@@ -1858,6 +1861,7 @@ impl DeadboltApp {
         let mut close_modal = false;
 
         egui::Window::new("Deadbolt Update")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
@@ -2014,6 +2018,7 @@ impl DeadboltApp {
         let events = ctx.input(|i| i.events.clone());
 
         egui::Window::new("Unlock Block")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .title_bar(false)

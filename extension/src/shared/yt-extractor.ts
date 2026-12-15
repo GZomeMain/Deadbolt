@@ -4,6 +4,7 @@ export interface ExtractedChannelInfo {
   channelId: string | null;
   handle: string | null;
   videoId: string | null;
+  isLive: boolean;
 }
 
 export function extractHandleFromUrl(raw: unknown): string | null {
@@ -155,16 +156,20 @@ function extractFromWatchContents(items: unknown[]): {
 export function extractChannelInfo(obj: unknown): ExtractedChannelInfo {
   const rec = asRecord(obj);
   if (!rec) {
-    return { channelId: null, handle: null, videoId: null };
+    return { channelId: null, handle: null, videoId: null, isLive: false };
   }
 
   let channelId: string | null = null;
   let handle: string | null = null;
+  let isLive = false;
   const videoId = extractVideoIdFromPayload(rec);
 
   // 1. /youtubei/v1/player & ytInitialPlayerResponse
   const videoDetails = asRecord(rec.videoDetails);
   if (videoDetails) {
+    if (videoDetails.isLive === true) {
+      isLive = true;
+    }
     const cid = pickStr(videoDetails, "channelId");
     if (isValidChannelId(cid)) {
       channelId = cid;
@@ -180,6 +185,9 @@ export function extractChannelInfo(obj: unknown): ExtractedChannelInfo {
   const micro = asRecord(rec.microformat);
   const playerMicro = asRecord(micro?.playerMicroformatRenderer);
   if (playerMicro) {
+    if (asRecord(playerMicro.liveBroadcastDetails)?.isLiveNow === true) {
+      isLive = true;
+    }
     if (!channelId) {
       const extId = pickStr(playerMicro, "externalChannelId");
       if (isValidChannelId(extId)) channelId = extId;
@@ -223,6 +231,65 @@ export function extractChannelInfo(obj: unknown): ExtractedChannelInfo {
     );
     if (!channelId && c4Nav.channelId) channelId = c4Nav.channelId;
     if (!handle && c4Nav.handle) handle = c4Nav.handle;
+  }
+
+  const pageHeader = asRecord(header?.pageHeaderRenderer);
+  if (pageHeader) {
+    if (!channelId) {
+      const cid = pickStr(pageHeader, "channelId");
+      if (isValidChannelId(cid)) channelId = cid;
+    }
+    const phNav = extractFromBrowseEndpoint(
+      asRecord(asRecord(pageHeader.navigationEndpoint)?.browseEndpoint)
+    );
+    if (!channelId && phNav.channelId) channelId = phNav.channelId;
+    if (!handle && phNav.handle) handle = phNav.handle;
+
+    const phvm = asRecord(asRecord(pageHeader.content)?.pageHeaderViewModel);
+    if (phvm) {
+      const phvmCid = pickStr(phvm, "channelId");
+      if (!channelId && isValidChannelId(phvmCid)) channelId = phvmCid;
+
+      const titleBrowse = extractFromBrowseEndpoint(
+        asRecord(
+          asRecord(
+            asRecord(
+              asRecord(asRecord(phvm.title)?.dynamicTextViewModel)?.rendererContext
+            )?.commandContext
+          )?.onTap
+        )?.innertubeCommand
+          ? asRecord(
+              asRecord(
+                asRecord(
+                  asRecord(
+                    asRecord(asRecord(phvm.title)?.dynamicTextViewModel)?.rendererContext
+                  )?.commandContext
+                )?.onTap
+              )?.innertubeCommand
+            )?.browseEndpoint as Record<string, unknown> | undefined
+          : undefined
+      );
+      if (!channelId && titleBrowse.channelId) channelId = titleBrowse.channelId;
+      if (!handle && titleBrowse.handle) handle = titleBrowse.handle;
+
+      if (!handle) {
+        const rows = asRecord(asRecord(phvm.metadata)?.contentMetadataViewModel)?.metadataRows;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const parts = asRecord(row)?.metadataParts;
+            if (!Array.isArray(parts)) continue;
+            for (const part of parts) {
+              const txt = pickStr(asRecord(asRecord(part)?.text), "content");
+              if (txt && txt.trim().startsWith("@")) {
+                handle = normalizeHandle(txt);
+                break;
+              }
+            }
+            if (handle) break;
+          }
+        }
+      }
+    }
   }
 
   // 3. /youtubei/v1/next watch results (twoColumn & singleColumn)
@@ -277,6 +344,7 @@ export function extractChannelInfo(obj: unknown): ExtractedChannelInfo {
     channelId: isValidChannelId(channelId) ? channelId : null,
     handle,
     videoId,
+    isLive,
   };
 }
 
@@ -291,6 +359,7 @@ function mergeVerified(
   if (!target.videoId && candidate.videoId) target.videoId = candidate.videoId;
   if (!target.channelId && candidate.channelId) target.channelId = candidate.channelId;
   if (!target.handle && candidate.handle) target.handle = candidate.handle;
+  if (!target.isLive && candidate.isLive) target.isLive = true;
 }
 
 /**
@@ -301,7 +370,7 @@ export function extractFromNavigateDetail(
   detail: unknown,
   expectedVideoId: string | null
 ): ExtractedChannelInfo {
-  const out: ExtractedChannelInfo = { channelId: null, handle: null, videoId: null };
+  const out: ExtractedChannelInfo = { channelId: null, handle: null, videoId: null, isLive: false };
   const rec = asRecord(detail);
   if (!rec) return out;
 

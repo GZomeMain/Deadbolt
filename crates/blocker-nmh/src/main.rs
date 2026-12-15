@@ -385,8 +385,16 @@ fn log_nmh(msg: &str) {
 
     let primary = std::path::PathBuf::from(shared::STATE_DIR).join("nmh.log");
     let try_append = |p: &std::path::Path| -> io::Result<()> {
+        const MAX_NMH_LOG_BYTES: u64 = 512 * 1024;
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = std::fs::metadata(p) {
+            if meta.len() >= MAX_NMH_LOG_BYTES {
+                let rotated = p.with_extension("log.1");
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(p, &rotated);
+            }
         }
         let mut f = std::fs::OpenOptions::new()
             .create(true)

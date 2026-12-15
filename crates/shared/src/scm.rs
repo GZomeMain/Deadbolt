@@ -147,13 +147,14 @@ impl ServiceController for WinServiceController {
             return Ok(false);
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        let word_len = (needed as usize).div_ceil(size_of::<u64>());
+        let mut buf = vec![0u64; word_len];
         let ok = unsafe {
             QueryServiceConfig2W(
                 svc,
                 SERVICE_CONFIG_FAILURE_ACTIONS,
-                buf.as_mut_ptr(),
-                needed,
+                buf.as_mut_ptr() as *mut u8,
+                (buf.len() * size_of::<u64>()) as u32,
                 &mut needed,
             )
         };
@@ -161,12 +162,23 @@ impl ServiceController for WinServiceController {
             CloseServiceHandle(svc);
             CloseServiceHandle(scm);
         }
-        if ok == 0 || buf.len() < size_of::<SERVICE_FAILURE_ACTIONSW>() {
+        let byte_len = buf.len() * size_of::<u64>();
+        if ok == 0 || byte_len < size_of::<SERVICE_FAILURE_ACTIONSW>() {
             return Ok(false);
         }
 
         let fa = unsafe { &*(buf.as_ptr() as *const SERVICE_FAILURE_ACTIONSW) };
         if fa.cActions == 0 || fa.lpsaActions.is_null() {
+            return Ok(false);
+        }
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + byte_len;
+        let actions_ptr = fa.lpsaActions as usize;
+        let actions_bytes = (fa.cActions as usize).saturating_mul(size_of::<SC_ACTION>());
+        if actions_ptr < buf_start
+            || actions_ptr.saturating_add(actions_bytes) > buf_end
+            || actions_ptr % std::mem::align_of::<SC_ACTION>() != 0
+        {
             return Ok(false);
         }
         let actions = unsafe { std::slice::from_raw_parts(fa.lpsaActions, fa.cActions as usize) };
@@ -297,6 +309,7 @@ pub fn dev_clean_stop_marker(service_name: &str) -> std::path::PathBuf {
     std::path::Path::new(crate::STATE_DIR).join(format!(".dev-clean-stop-{service_name}"))
 }
 
+#[cfg(feature = "dev-bypass")]
 pub fn mark_dev_clean_stop(service_name: &str) {
     let path = dev_clean_stop_marker(service_name);
     if let Some(parent) = path.parent() {
@@ -305,10 +318,19 @@ pub fn mark_dev_clean_stop(service_name: &str) {
     let _ = fs::write(path, b"clean-stop");
 }
 
+#[cfg(not(feature = "dev-bypass"))]
+pub fn mark_dev_clean_stop(_service_name: &str) {}
+
 pub fn clear_dev_clean_stop(service_name: &str) {
     let _ = fs::remove_file(dev_clean_stop_marker(service_name));
 }
 
+#[cfg(feature = "dev-bypass")]
 pub fn is_dev_clean_stop_marked(service_name: &str) -> bool {
     dev_clean_stop_marker(service_name).exists()
+}
+
+#[cfg(not(feature = "dev-bypass"))]
+pub fn is_dev_clean_stop_marked(_service_name: &str) -> bool {
+    false
 }

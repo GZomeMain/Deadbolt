@@ -597,17 +597,17 @@ impl EffectiveRule {
                     if let Some(match_other) = other.rule.allowed_browsers.iter().find(|ob| {
                         ob.engine == ab.engine && ob.exe.eq_ignore_ascii_case(&ab.exe)
                     }) {
-                        if !match_other.allowed_user_data_dirs.is_empty() {
-                            if ab.allowed_user_data_dirs.is_empty() {
-                                ab.allowed_user_data_dirs =
-                                    match_other.allowed_user_data_dirs.clone();
-                            } else {
-                                let other_dirs = lower_set(
-                                    match_other.allowed_user_data_dirs.iter().map(String::as_str),
-                                );
-                                ab.allowed_user_data_dirs
-                                    .retain(|d| other_dirs.contains(&d.trim().to_ascii_lowercase()));
-                            }
+                        // Empty `allowed_user_data_dirs` means default profile dir only (strictest).
+                        if ab.allowed_user_data_dirs.is_empty()
+                            || match_other.allowed_user_data_dirs.is_empty()
+                        {
+                            ab.allowed_user_data_dirs.clear();
+                        } else {
+                            let other_dirs = lower_set(
+                                match_other.allowed_user_data_dirs.iter().map(String::as_str),
+                            );
+                            ab.allowed_user_data_dirs
+                                .retain(|d| other_dirs.contains(&d.trim().to_ascii_lowercase()));
                         }
                         true
                     } else {
@@ -800,7 +800,10 @@ impl EffectiveRule {
                     LockType::Schedule { lock_end_utc, .. } => Some(*lock_end_utc),
                     LockType::Timer {
                         remaining_monotonic_secs,
-                    } => Some(now_utc + chrono::Duration::seconds(*remaining_monotonic_secs as i64)),
+                    } => chrono::TimeDelta::try_seconds(
+                        (*remaining_monotonic_secs).min(315_360_000) as i64,
+                    )
+                    .and_then(|d| now_utc.checked_add_signed(d)),
                     _ => None,
                 })
                 .max()
@@ -1053,15 +1056,18 @@ fn validate_lock_type_transition(
             LockType::Allowance {
                 daily_budget_secs: old_budget,
                 used_today_secs: old_used,
-                ..
+                last_reset_day: old_reset_day,
             },
             LockType::Allowance {
                 daily_budget_secs: new_budget,
                 used_today_secs: new_used,
-                ..
+                last_reset_day: new_reset_day,
             },
         ) => {
-            if *new_budget > *old_budget || *new_used < *old_used {
+            if *new_budget > *old_budget
+                || *new_used < *old_used
+                || new_reset_day != old_reset_day
+            {
                 return Err(TransitionError::RelaxedAllowance);
             }
             Ok(())
@@ -1119,6 +1125,13 @@ pub fn validate_block_rule_transition(
         }
     }
 
+    if curr.mode == BlockMode::Blocklist
+        && !curr.allowed_browsers.is_empty()
+        && incoming.allowed_browsers.is_empty()
+    {
+        return Err(TransitionError::RelaxedBlockMode);
+    }
+
     for new_b in &incoming.allowed_browsers {
         let old_b = curr
             .allowed_browsers
@@ -1135,9 +1148,24 @@ pub fn validate_block_rule_transition(
         }
     }
 
-    let old_exempts = lower_set(curr.exempt_renderer_exes.iter().map(|e| e.exe.as_str()));
     for new_e in &incoming.exempt_renderer_exes {
-        if !old_exempts.contains(&new_e.exe.trim().to_ascii_lowercase()) {
+        let Some(old_e) = curr
+            .exempt_renderer_exes
+            .iter()
+            .find(|e| e.exe.trim().eq_ignore_ascii_case(new_e.exe.trim()))
+        else {
+            return Err(TransitionError::AddedExemptRenderer(new_e.exe.clone()));
+        };
+        if old_e.original_filename.is_some()
+            && new_e.original_filename.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                != old_e.original_filename.as_deref().map(|s| s.trim().to_ascii_lowercase())
+        {
+            return Err(TransitionError::AddedExemptRenderer(new_e.exe.clone()));
+        }
+        if old_e.path_contains.is_some()
+            && new_e.path_contains.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                != old_e.path_contains.as_deref().map(|s| s.trim().to_ascii_lowercase())
+        {
             return Err(TransitionError::AddedExemptRenderer(new_e.exe.clone()));
         }
     }
@@ -1145,7 +1173,7 @@ pub fn validate_block_rule_transition(
     match (&curr.youtube, &incoming.youtube) {
         (Some(_), None) => return Err(TransitionError::RemovedYoutubeRule),
         (Some(old_yt), Some(new_yt)) => {
-            if old_yt.mode == BlockMode::Allowlist && new_yt.mode == BlockMode::Blocklist {
+            if old_yt.mode != new_yt.mode {
                 return Err(TransitionError::RelaxedYoutubeMode);
             }
             if old_yt.block_home_feed && !new_yt.block_home_feed {
@@ -1202,7 +1230,7 @@ pub fn validate_block_rule_transition(
     match (&curr.websites, &incoming.websites) {
         (Some(_), None) => return Err(TransitionError::RemovedWebsiteRule),
         (Some(old_w), Some(new_w)) => {
-            if old_w.mode == BlockMode::Allowlist && new_w.mode == BlockMode::Blocklist {
+            if old_w.mode != new_w.mode {
                 return Err(TransitionError::RelaxedWebsiteMode);
             }
             if old_w.mode == BlockMode::Allowlist {
@@ -1296,6 +1324,11 @@ impl<P: DataProtector> StateStore<P> {
 
     pub fn load(&self) -> StateLoadOutcome {
         if !self.state_path.exists() {
+            if self.key_path.exists() {
+                return StateLoadOutcome::Tampered(
+                    "DPAPI key file exists but state.json is missing".to_string(),
+                );
+            }
             return StateLoadOutcome::NotInitialized;
         }
         if !self.key_path.exists() {

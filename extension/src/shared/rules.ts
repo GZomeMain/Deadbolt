@@ -186,7 +186,7 @@ export function classifyYoutubeUrl(rawUrl: string): ClassifiedUrl {
     };
   }
 
-  const host = u.hostname.toLowerCase();
+  const host = u.hostname.toLowerCase().replace(/\.+$/g, "");
   const path = u.pathname;
 
   if (
@@ -241,6 +241,15 @@ export function classifyYoutubeUrl(rawUrl: string): ClassifiedUrl {
       handleFromUrl: null,
     };
   }
+  const channelLiveMatch = path.match(/^\/channel\/(UC[A-Za-z0-9_-]+)\/live(?:\/|$)/);
+  if (channelLiveMatch) {
+    return {
+      pageType: "live",
+      isEmbed: false,
+      channelIdFromUrl: channelLiveMatch[1],
+      handleFromUrl: null,
+    };
+  }
   const channelMatch = path.match(/^\/channel\/(UC[A-Za-z0-9_-]+)/);
   if (channelMatch) {
     return {
@@ -250,6 +259,15 @@ export function classifyYoutubeUrl(rawUrl: string): ClassifiedUrl {
       handleFromUrl: null,
     };
   }
+  const handleLiveMatch = path.match(/^\/(@[^/]+)\/live(?:\/|$)/);
+  if (handleLiveMatch) {
+    return {
+      pageType: "live",
+      isEmbed: false,
+      channelIdFromUrl: null,
+      handleFromUrl: normalizeHandle(handleLiveMatch[1]),
+    };
+  }
   const handleMatch = path.match(/^\/(@[^/]+)/);
   if (handleMatch) {
     return {
@@ -257,6 +275,22 @@ export function classifyYoutubeUrl(rawUrl: string): ClassifiedUrl {
       isEmbed: false,
       channelIdFromUrl: null,
       handleFromUrl: normalizeHandle(handleMatch[1]),
+    };
+  }
+  if (/^\/(?:c|user)\/[^/]+\/live(?:\/|$)/.test(path)) {
+    return {
+      pageType: "live",
+      isEmbed: false,
+      channelIdFromUrl: null,
+      handleFromUrl: null,
+    };
+  }
+  if (/^\/(?:c|user)\/[^/]+/.test(path)) {
+    return {
+      pageType: "channel",
+      isEmbed: false,
+      channelIdFromUrl: null,
+      handleFromUrl: null,
     };
   }
 
@@ -278,6 +312,7 @@ export interface FilterContext {
   channelId?: string | null;
   handle?: string | null;
   handleToChannelId?: Record<string, string>;
+  isLive?: boolean;
 }
 
 /**
@@ -306,7 +341,7 @@ export function evaluateYoutubeAccess(
   if (classified.pageType === "shorts" && rule.block_shorts) {
     return { action: "block", reason: "youtube shorts are blocked" };
   }
-  if (classified.pageType === "live" && rule.block_live) {
+  if ((classified.pageType === "live" || ctx.isLive) && rule.block_live) {
     return { action: "block", reason: "youtube live streams are blocked" };
   }
 
@@ -355,7 +390,13 @@ export function evaluateYoutubeAccess(
     // Allow direct @handle check ONLY if handle is in configured handles AND we have no UC... yet?
     // Spec: "Match canonical UC... channel IDs (with handle-to-ID caching), never display names alone."
     // And on /watch, /shorts, /live if no valid UC... resolves within 2s, fail closed.
-    if (classified.pageType === "handle" && handle && rule.mode === "blocklist" && allowedHandles.has(handle)) {
+    if (
+      (classified.pageType === "handle" ||
+        (classified.pageType === "live" && classified.handleFromUrl !== null)) &&
+      handle &&
+      rule.mode === "blocklist" &&
+      allowedHandles.has(handle)
+    ) {
       return { action: "block", reason: `blocked handle ${handle}` };
     }
     return {
@@ -394,16 +435,30 @@ export function evaluateYoutubeAccess(
 
 export const BLOCKED_BROWSER_ADMIN_URLS = [
   "chrome://extensions",
+  "chrome://inspect",
   "edge://extensions",
   "brave://extensions",
+  "thorium://extensions",
   "vivaldi://extensions",
   "opera://extensions",
   "about:addons",
   "about:config",
+  "about:debugging",
+  "about:profiles",
+  "about:policies",
   "chrome://policy",
   "edge://policy",
   "brave://policy",
+  "vivaldi://policy",
+  "opera://policy",
 ];
+
+function isIpLiteral(hostOrDomain: string): boolean {
+  if (hostOrDomain.startsWith("[") && hostOrDomain.endsWith("]")) {
+    return true;
+  }
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostOrDomain);
+}
 
 export function normalizeDomain(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -411,28 +466,64 @@ export function normalizeDomain(raw: string | null | undefined): string | null {
   if (!s) return null;
   if (s.startsWith("https://")) s = s.slice(8);
   else if (s.startsWith("http://")) s = s.slice(7);
-  const slash = s.indexOf("/");
-  if (slash !== -1) s = s.slice(0, slash);
-  const query = s.indexOf("?");
-  if (query !== -1) s = s.slice(0, query);
-  const hash = s.indexOf("#");
-  if (hash !== -1) s = s.slice(0, hash);
-  const colon = s.indexOf(":");
-  if (colon !== -1) s = s.slice(0, colon);
   while (s.startsWith("*.")) s = s.slice(2);
-  if (s.startsWith("www.")) s = s.slice(4);
-  s = s.replace(/^\.+|\.+$/g, "");
-  if (!s || (!s.includes(".") && s !== "localhost") || !/^[a-z0-9.-]+$/.test(s)) {
+  if (!s) return null;
+
+  // Wrap bare IPv6 literal (e.g. "::1" or "2001:db8::1") so URL parser accepts it
+  if (!s.startsWith("[") && !s.includes("@") && !s.includes("/")) {
+    const firstColon = s.indexOf(":");
+    const lastColon = s.lastIndexOf(":");
+    if (firstColon !== -1 && firstColon !== lastColon) {
+      s = `[${s}]`;
+    }
+  }
+
+  let parsedHost: string;
+  try {
+    parsedHost = new URL(`http://${s}`).hostname.toLowerCase();
+  } catch {
     return null;
   }
-  return s;
+
+  if (parsedHost.startsWith("www.")) parsedHost = parsedHost.slice(4);
+  parsedHost = parsedHost.replace(/^\.+|\.+$/g, "");
+  if (!parsedHost) return null;
+
+  if (parsedHost.startsWith("[") && parsedHost.endsWith("]")) {
+    return parsedHost;
+  }
+
+  if ((!parsedHost.includes(".") && parsedHost !== "localhost") || !/^[a-z0-9.-]+$/.test(parsedHost)) {
+    return null;
+  }
+  return parsedHost;
 }
 
 export function hostMatchesDomain(host: string, domain: string): boolean {
   const h = host.trim().toLowerCase().replace(/\.+$/g, "");
   const d = domain.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
   if (!h || !d) return false;
+  if (isIpLiteral(d)) {
+    return h === d;
+  }
   return h === d || h.endsWith(`.${d}`);
+}
+
+export function unwrapNestedUrl(rawUrl: string): string {
+  let cur = rawUrl.trim();
+  for (let i = 0; i < 4; i++) {
+    const lower = cur.toLowerCase();
+    if (lower.startsWith("view-source:")) {
+      cur = cur.slice("view-source:".length).trim();
+    } else if (lower.startsWith("blob:")) {
+      cur = cur.slice("blob:".length).trim();
+    } else if (lower.startsWith("filesystem:")) {
+      cur = cur.slice("filesystem:".length).trim();
+    } else {
+      break;
+    }
+  }
+  return cur;
 }
 
 export function evaluateWebsiteAccess(
@@ -442,13 +533,37 @@ export function evaluateWebsiteAccess(
   if (!rule) {
     return { action: "allow", reason: "no website rule active" };
   }
+  const trimmedRaw = rawUrl.trim();
+  const unwrapped = unwrapNestedUrl(trimmedRaw);
   let u: URL;
   try {
-    u = new URL(rawUrl);
+    u = new URL(unwrapped);
   } catch {
+    const lowerRaw = trimmedRaw.toLowerCase();
+    if (
+      rule.mode === "allowlist" &&
+      (lowerRaw.startsWith("data:") ||
+        lowerRaw.startsWith("blob:") ||
+        lowerRaw.startsWith("filesystem:") ||
+        lowerRaw.startsWith("view-source:"))
+    ) {
+      return { action: "block", reason: "nested/opaque url blocked in allowlist mode" };
+    }
     return { action: "allow", reason: "non-url" };
   }
   if (u.protocol !== "http:" && u.protocol !== "https:") {
+    const lowerRaw = trimmedRaw.toLowerCase();
+    if (
+      rule.mode === "allowlist" &&
+      (u.protocol === "data:" ||
+        u.protocol === "blob:" ||
+        u.protocol === "filesystem:" ||
+        lowerRaw.startsWith("data:") ||
+        lowerRaw.startsWith("blob:") ||
+        lowerRaw.startsWith("filesystem:"))
+    ) {
+      return { action: "block", reason: `protocol ${u.protocol} blocked in allowlist mode` };
+    }
     return { action: "allow", reason: "non-http url" };
   }
   const host = u.hostname.toLowerCase().replace(/\.+$/g, "");
@@ -476,7 +591,8 @@ export function isPipBlockActive(rule: EffectiveRule | null | undefined): boolea
 
 export function isRestrictedSettingsUrl(url: string | undefined): boolean {
   if (!url) return false;
-  if (url.startsWith("https://") || url.startsWith("http://")) return false;
-  const prefix = url.slice(0, 24).toLowerCase();
-  return BLOCKED_BROWSER_ADMIN_URLS.some((blocked) => prefix.startsWith(blocked));
+  const unwrapped = unwrapNestedUrl(url);
+  if (unwrapped.startsWith("https://") || unwrapped.startsWith("http://")) return false;
+  const lower = unwrapped.toLowerCase();
+  return BLOCKED_BROWSER_ADMIN_URLS.some((blocked) => lower.startsWith(blocked));
 }
