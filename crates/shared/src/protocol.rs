@@ -313,6 +313,7 @@ pub enum HbClientMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AdminRequest {
     GetStatus,
+    CheckpointState,
     GetActivityLog {
         #[serde(default)]
         limit: usize,

@@ -248,18 +248,10 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  ExistingAppDir: string;
 begin
   Result := '';
-  ExistingAppDir := ExpandConstant('{autopf}\Blocker');
-  if IsDeadboltLockActiveFromDir(ExistingAppDir) then
-  begin
-    Result := 'Deadbolt cannot be upgraded or reinstalled while a lock is currently active.';
-    Exit;
-  end;
   // Stop running services and lingering blocker-* processes before file-lock checks and upgrades
-  // while preserving C:\ProgramData\Blocker\state.json
+  // while preserving C:\ProgramData\Blocker\state.json so any active locks resume automatically.
   StopExistingServicesForUpgrade;
 end;
 

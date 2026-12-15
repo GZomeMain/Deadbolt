@@ -1235,7 +1235,8 @@ impl DeadboltApp {
                         ("30m", 30),
                         ("1h", 60),
                         ("2h", 120),
-                        ("4h", 240),
+                        ("24h", 1440),
+                        ("7d", 10_080),
                     ] {
                         let candidate = mins * 60;
                         let allowed = !locked || candidate >= *remaining_monotonic_secs;
@@ -1250,7 +1251,7 @@ impl DeadboltApp {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Hours:");
-                    ui.add(egui::DragValue::new(&mut ed.timer_hours).range(0..=720));
+                    ui.add(egui::DragValue::new(&mut ed.timer_hours).range(0..=87_600));
                     ui.label("Minutes:");
                     ui.add(egui::DragValue::new(&mut ed.timer_mins).range(0..=59));
                     let next_secs = (ed.timer_hours * 3600 + ed.timer_mins * 60).max(60);
@@ -1391,7 +1392,7 @@ impl DeadboltApp {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Lock End (from now):");
-                    let d_resp = ui.add(egui::DragValue::new(&mut ed.sched_days).range(0..=365));
+                    let d_resp = ui.add(egui::DragValue::new(&mut ed.sched_days).range(0..=3650));
                     ui.label("days");
                     let h_resp = ui.add(egui::DragValue::new(&mut ed.sched_hours).range(0..=23));
                     ui.label("hours");

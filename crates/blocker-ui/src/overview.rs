@@ -423,7 +423,7 @@ impl DeadboltApp {
                 if resp.changed() {
                     self.quick_mins_input.retain(|c| c.is_ascii_digit());
                     if let Ok(parsed) = self.quick_mins_input.parse::<u64>() {
-                        self.quick_mins = parsed.clamp(1, 1440);
+                        self.quick_mins = parsed.clamp(1, 5_256_000);
                     }
                 }
                 if resp.lost_focus() {
@@ -432,7 +432,7 @@ impl DeadboltApp {
                     }
                     self.quick_mins_input = self.quick_mins.to_string();
                 }
-                ui.label(RichText::new("m").size(12.0).color(TEXT_MUTED));
+                ui.label(RichText::new("min (up to 10y)").size(11.5).color(TEXT_MUTED));
             });
 
             ui.add_space(8.0);

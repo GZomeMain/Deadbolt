@@ -250,6 +250,19 @@ impl<P: DataProtector> SharedServiceState<P> {
             AdminRequest::GetStatus => AdminResponse::Status {
                 status: self.to_status(now_mono, trusted_utc),
             },
+            AdminRequest::CheckpointState => {
+                self.state.last_checkpoint_utc = trusted_utc;
+                self.state.last_checkpoint_monotonic_ms = now_mono;
+                if let Err(e) = self.store.save(&self.state) {
+                    return AdminResponse::Error {
+                        message: format!("failed to checkpoint state: {e}"),
+                    };
+                }
+                AdminResponse::Ok {
+                    message: "state checkpointed".to_string(),
+                    status: self.to_status(now_mono, trusted_utc),
+                }
+            }
             AdminRequest::GetActivityLog { limit } => {
                 let capped = if limit == 0 { 100 } else { limit.min(500) };
                 let entries = read_recent_activity_log(

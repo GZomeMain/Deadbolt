@@ -1896,18 +1896,18 @@ impl DeadboltApp {
 
                 if locked {
                     egui::Frame::none()
-                        .fill(ACCENT_CRIMSON.gamma_multiply(0.16))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_CRIMSON.gamma_multiply(0.6)))
+                        .fill(ACCENT_OCHRE.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_OCHRE.gamma_multiply(0.6)))
                         .rounding(theme::CONTROL_ROUNDING)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.label(
                                 RichText::new(
-                                    "Update available — finish active locks before installing",
+                                    "An active lock is running — your lock state and end time will be saved before updating and resumed automatically.",
                                 )
                                 .strong()
-                                .color(ACCENT_CRIMSON),
+                                .color(ACCENT_OCHRE),
                             );
                         });
                     ui.add_space(10.0);
