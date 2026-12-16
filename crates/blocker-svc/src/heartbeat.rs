@@ -423,6 +423,7 @@ impl HeartbeatCoordinator {
             | HbClientMessage::RequestSync { .. }
             | HbClientMessage::ExtendBlock { .. }
             | HbClientMessage::BlockSite { .. }
+            | HbClientMessage::BlockYoutubeChannel { .. }
             | HbClientMessage::OpenUi { .. } => {
                 log_hb_debug("[BlockerHB] ignoring admin-only client message on heartbeat pipe");
                 (0, Vec::new())
@@ -1004,11 +1005,15 @@ mod tests {
         let (pid, admin_replies) = hb.on_client_message_with_blocks(
             HbClientMessage::StartQuickLock {
                 duration_secs: 900,
+                until_utc: None,
                 name: None,
                 domains: vec![],
                 block_shorts: None,
                 block_home_feed: None,
+                block_search: None,
+                block_live: None,
                 block_pip: false,
+                yt_channels: vec![],
                 request_id: None,
             },
             2_000,

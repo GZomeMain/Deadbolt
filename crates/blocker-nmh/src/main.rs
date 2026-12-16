@@ -197,6 +197,7 @@ fn attach_verified_browser(mut msg: HbClientMessage, ancestor: &BrowserAncestor)
         | HbClientMessage::RequestSync { .. }
         | HbClientMessage::ExtendBlock { .. }
         | HbClientMessage::BlockSite { .. }
+        | HbClientMessage::BlockYoutubeChannel { .. }
         | HbClientMessage::OpenUi { .. } => {}
     }
     msg
@@ -235,22 +236,30 @@ fn forward_admin_command<W: Write>(
         ),
         HbClientMessage::StartQuickLock {
             duration_secs,
+            until_utc,
             name,
             domains,
             block_shorts,
             block_home_feed,
+            block_search,
+            block_live,
             block_pip,
+            yt_channels,
             request_id,
         } => (
             "start_quick_lock",
             request_id,
             AdminRequest::StartQuickLock {
                 duration_secs,
+                until_utc,
                 name,
                 domains,
                 block_shorts,
                 block_home_feed,
+                block_search,
+                block_live,
                 block_pip,
+                yt_channels,
                 unlock_method: None,
                 block_taskmgr: None,
                 allow_zero_extend_when_locked: false,
@@ -271,22 +280,72 @@ fn forward_admin_command<W: Write>(
         HbClientMessage::BlockSite {
             domain,
             duration_secs,
+            until_utc,
             request_id,
         } => (
             "block_site",
             request_id,
             AdminRequest::StartQuickLock {
                 duration_secs,
+                until_utc,
                 name: None,
                 domains: vec![domain],
                 block_shorts: Some(false),
                 block_home_feed: Some(false),
+                block_search: None,
+                block_live: None,
                 block_pip: false,
+                yt_channels: Vec::new(),
                 unlock_method: None,
                 block_taskmgr: None,
                 allow_zero_extend_when_locked: true,
             },
         ),
+        HbClientMessage::BlockYoutubeChannel {
+            channel_id,
+            handle,
+            duration_secs,
+            until_utc,
+            request_id,
+        } => {
+            let mut yt_channels = Vec::new();
+            if let Some(id) = channel_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                yt_channels.push(id);
+            }
+            if let Some(h) = handle.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                yt_channels.push(h);
+            }
+            if yt_channels.is_empty() {
+                let err_ack = HbServerMessage::CommandResult {
+                    request_id,
+                    action: "block_youtube_channel".to_string(),
+                    ok: false,
+                    message: "channel_id or handle is required".to_string(),
+                    rules_version: None,
+                };
+                write_frame(stdout_w, &err_ack)?;
+                return Ok(());
+            }
+            (
+                "block_youtube_channel",
+                request_id,
+                AdminRequest::StartQuickLock {
+                    duration_secs,
+                    until_utc,
+                    name: None,
+                    domains: Vec::new(),
+                    block_shorts: Some(false),
+                    block_home_feed: Some(false),
+                    block_search: None,
+                    block_live: None,
+                    block_pip: false,
+                    yt_channels,
+                    unlock_method: None,
+                    block_taskmgr: None,
+                    allow_zero_extend_when_locked: true,
+                },
+            )
+        }
         HbClientMessage::OpenUi { request_id } => {
             let ack = match launch_desktop_ui() {
                 Ok(message) => HbServerMessage::CommandResult {
@@ -449,6 +508,7 @@ where
                 | HbClientMessage::RequestSync { .. }
                 | HbClientMessage::ExtendBlock { .. }
                 | HbClientMessage::BlockSite { .. }
+                | HbClientMessage::BlockYoutubeChannel { .. }
                 | HbClientMessage::OpenUi { .. } => {
                     if let Err(e) = forward_admin_command(msg, admin, &mut stdout_w) {
                         log_nmh(&format!("stdout write_frame error on admin command: {e}"));
@@ -733,11 +793,15 @@ mod tests {
             &mut stdin_bytes,
             &HbClientMessage::StartQuickLock {
                 duration_secs: 1800,
+                until_utc: None,
                 name: Some("Sprint".into()),
                 domains: vec!["reddit.com".into()],
                 block_shorts: Some(true),
                 block_home_feed: None,
+                block_search: None,
+                block_live: None,
                 block_pip: false,
+                yt_channels: Vec::new(),
                 request_id: Some("req-ql".into()),
             },
         )
@@ -899,6 +963,7 @@ mod tests {
             HbClientMessage::BlockSite {
                 domain: "reddit.com".into(),
                 duration_secs: 1800,
+                until_utc: None,
                 request_id: Some("r-site".into()),
             },
             &admin_sync,
@@ -922,5 +987,150 @@ mod tests {
                 ..
             } if domains == &vec!["reddit.com".to_string()]
         ));
+    }
+
+    #[test]
+    fn forwards_youtube_channel_and_until_date_quick_lock_and_block_site() {
+        let decode_json_msg = |json: &str| -> HbClientMessage {
+            let bytes = json.as_bytes();
+            let mut framed = Vec::with_capacity(4 + bytes.len());
+            framed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            framed.extend_from_slice(bytes);
+            read_frame(&mut io::Cursor::new(framed)).unwrap()
+        };
+
+        let msg_yt = decode_json_msg(
+            r#"{"type":"block_youtube_channel","channel_id":"UC1234567890123456789012","handle":"@distracting","duration_secs":0,"until_utc":"2026-12-22T23:59:00Z","request_id":"req-yt"}"#,
+        );
+        let target_utc = match &msg_yt {
+            HbClientMessage::BlockYoutubeChannel { until_utc, .. } => *until_utc,
+            other => panic!("unexpected msg: {other:?}"),
+        };
+        assert!(target_utc.is_some());
+
+        let msg_ql = HbClientMessage::StartQuickLock {
+            duration_secs: 0,
+            until_utc: target_utc,
+            name: Some("Deep Focus".into()),
+            domains: vec!["reddit.com".into()],
+            block_shorts: Some(false),
+            block_home_feed: Some(false),
+            block_search: Some(true),
+            block_live: Some(true),
+            block_pip: true,
+            yt_channels: vec!["@test".into()],
+            request_id: Some("req-ql".into()),
+        };
+        let msg_site = HbClientMessage::BlockSite {
+            domain: "x.com".into(),
+            duration_secs: 0,
+            until_utc: target_utc,
+            request_id: Some("req-site".into()),
+        };
+
+        let admin = MockAdminClient {
+            requests: std::sync::Mutex::new(Vec::new()),
+            response: std::sync::Mutex::new(Ok(AdminResponse::Ok {
+                message: "ok".into(),
+                status: sample_status(),
+            })),
+        };
+
+        let mut stdin_bytes = Vec::new();
+        write_frame(&mut stdin_bytes, &msg_yt).unwrap();
+        write_frame(&mut stdin_bytes, &msg_ql).unwrap();
+        write_frame(&mut stdin_bytes, &msg_site).unwrap();
+
+        let mut stdout_bytes = Vec::new();
+        let pipe = MockHbPipe {
+            written: Vec::new(),
+        };
+        let ancestor = Arc::new(BrowserAncestor {
+            root_pid: 4242,
+            browser_exe: "zen.exe".into(),
+        });
+
+        run_bridge(
+            io::Cursor::new(stdin_bytes),
+            &mut stdout_bytes,
+            pipe,
+            &admin,
+            ancestor,
+        )
+        .unwrap();
+
+        let reqs = admin.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(
+            reqs[0],
+            AdminRequest::StartQuickLock {
+                duration_secs: 0,
+                until_utc: target_utc,
+                name: None,
+                domains: Vec::new(),
+                block_shorts: Some(false),
+                block_home_feed: Some(false),
+                block_search: None,
+                block_live: None,
+                block_pip: false,
+                yt_channels: vec![
+                    "UC1234567890123456789012".to_string(),
+                    "@distracting".to_string(),
+                ],
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: true,
+            }
+        );
+        assert_eq!(
+            reqs[1],
+            AdminRequest::StartQuickLock {
+                duration_secs: 0,
+                until_utc: target_utc,
+                name: Some("Deep Focus".into()),
+                domains: vec!["reddit.com".into()],
+                block_shorts: Some(false),
+                block_home_feed: Some(false),
+                block_search: Some(true),
+                block_live: Some(true),
+                block_pip: true,
+                yt_channels: vec!["@test".into()],
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: false,
+            }
+        );
+        assert_eq!(
+            reqs[2],
+            AdminRequest::StartQuickLock {
+                duration_secs: 0,
+                until_utc: target_utc,
+                name: None,
+                domains: vec!["x.com".into()],
+                block_shorts: Some(false),
+                block_home_feed: Some(false),
+                block_search: None,
+                block_live: None,
+                block_pip: false,
+                yt_channels: Vec::new(),
+                unlock_method: None,
+                block_taskmgr: None,
+                allow_zero_extend_when_locked: true,
+            }
+        );
+
+        let mut cur = io::Cursor::new(stdout_bytes);
+        let _sync1: HbServerMessage = read_frame(&mut cur).unwrap();
+        let ack1: HbServerMessage = read_frame(&mut cur).unwrap();
+        assert_eq!(
+            ack1,
+            HbServerMessage::CommandResult {
+                request_id: Some("req-yt".into()),
+                action: "block_youtube_channel".into(),
+                ok: true,
+                message: "ok".into(),
+                rules_version: Some(5),
+            }
+        );
     }
 }

@@ -13,7 +13,8 @@ use shared::protocol::{
     read_frame, write_frame, AdminRequest, AdminResponse, UnlockChallengeInfo,
 };
 use shared::schema::{
-    normalize_domain, BlockProfile, BlockRule, EffectiveRule, LockType, UnlockMethod,
+    normalize_domain, parse_schedule_hhmm, BlockProfile, BlockRule, EffectiveRule, LockType,
+    UnlockMethod,
 };
 use shared::PIPE_ADMIN;
 
@@ -103,6 +104,23 @@ fn validate_block_syntax(block: &BlockProfile) -> Result<()> {
     if block.id.trim().is_empty() {
         bail!("block.id must not be empty");
     }
+    if let UnlockMethod::Cooldown { wait_secs } = block.unlock_method {
+        if !(5..=2_592_000).contains(&wait_secs) {
+            bail!("cooldown wait_secs must be between 5 and 2592000 seconds (30 days)");
+        }
+    }
+    if let LockType::Schedule { windows, .. } = &block.lock_type {
+        for w in windows {
+            let start = parse_schedule_hhmm(&w.start_hhmm)
+                .filter(|&m| m < 1440)
+                .with_context(|| format!("invalid schedule start_hhmm '{}'", w.start_hhmm))?;
+            let end = parse_schedule_hhmm(&w.end_hhmm)
+                .with_context(|| format!("invalid schedule end_hhmm '{}'", w.end_hhmm))?;
+            if start >= 1440 || end > 1440 {
+                bail!("schedule window times out of range");
+            }
+        }
+    }
     validate_rule_syntax(&block.rule)
 }
 
@@ -114,18 +132,58 @@ fn send_admin_request(req: &AdminRequest) -> Result<AdminResponse> {
     Ok(resp)
 }
 
+fn format_duration_human(secs: u64) -> String {
+    if secs == 0 {
+        return "0s".into();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if rem > 0 {
+        parts.push(format!("{rem}s"));
+    }
+    parts.join(" ")
+}
+
 fn format_lock_type(lt: &LockType, now: chrono::DateTime<Utc>) -> String {
     match lt {
         LockType::Timer {
             remaining_monotonic_secs,
-        } => format!("Timer({remaining_monotonic_secs}s left)"),
+        } => format!("Timer({} left)", format_duration_human(*remaining_monotonic_secs)),
+        LockType::UntilDate { lock_end_utc } => {
+            let rem = (*lock_end_utc - now).num_seconds().max(0) as u64;
+            format!(
+                "UntilDate({} | {} left)",
+                lock_end_utc.format("%Y-%m-%d %H:%M UTC"),
+                format_duration_human(rem)
+            )
+        }
         LockType::Schedule {
             windows,
             lock_end_utc,
-        } => {
-            let rem = (*lock_end_utc - now).num_seconds().max(0);
-            format!("Schedule({} windows, {rem}s until end)", windows.len())
-        }
+        } => match lock_end_utc {
+            Some(end) => {
+                let rem = (*end - now).num_seconds().max(0) as u64;
+                format!(
+                    "Schedule({} windows, {} until {})",
+                    windows.len(),
+                    format_duration_human(rem),
+                    end.format("%Y-%m-%d %H:%M UTC"),
+                )
+            }
+            None => format!("Schedule({} windows, ongoing)", windows.len()),
+        },
         LockType::Allowance {
             daily_budget_secs,
             used_today_secs,
@@ -140,7 +198,10 @@ fn format_lock_type(lt: &LockType, now: chrono::DateTime<Utc>) -> String {
             ..
         } => {
             let phase = if *in_break { "Break" } else { "Work" };
-            format!("Routine({phase} {phase_remaining_secs}s left, {remaining_cycles} cycles)")
+            format!(
+                "Routine({phase} {} left, {remaining_cycles} cycles)",
+                format_duration_human(*phase_remaining_secs)
+            )
         }
     }
 }
@@ -150,7 +211,9 @@ fn format_unlock_method(um: &UnlockMethod) -> String {
         UnlockMethod::Unbreakable => "Unbreakable".into(),
         UnlockMethod::RandomText { char_count } => format!("RandomText({char_count} chars)"),
         UnlockMethod::Passcode { .. } => "Passcode".into(),
-        UnlockMethod::Cooldown { wait_secs } => format!("Cooldown({wait_secs}s)"),
+        UnlockMethod::Cooldown { wait_secs } => {
+            format!("Cooldown({})", format_duration_human(*wait_secs))
+        }
     }
 }
 
@@ -196,6 +259,12 @@ fn main() -> Result<()> {
                             "  Remaining Monotonic: {}s",
                             status.effective_rule.remaining_monotonic_secs
                         );
+                        if let Some(until) = status.effective_rule.locked_until_utc {
+                            println!(
+                                "  Locked Until UTC:    {}",
+                                until.format("%Y-%m-%d %H:%M:%S UTC")
+                            );
+                        }
                         println!("  Wall Clock Tampered: {}", status.wall_clock_tampered);
                         println!("  Fail-Closed Tamper:  {}", status.fail_closed_tamper);
                         if status.blocks.is_empty() {
@@ -311,7 +380,9 @@ fn main() -> Result<()> {
                         } => {
                             if remaining_secs > 0 {
                                 println!(
-                                    "Cooldown started for '{block}' ({remaining_secs}s / {wait_secs}s remaining). Re-run unlock once cooldown elapses."
+                                    "Cooldown started for '{block}' ({} / {} remaining). Re-run unlock once cooldown elapses.",
+                                    format_duration_human(remaining_secs),
+                                    format_duration_human(wait_secs),
                                 );
                                 return Ok(());
                             }
@@ -352,10 +423,16 @@ fn main() -> Result<()> {
         }
         Commands::DryRun { file } => {
             let block = load_block_file(&file)?;
-            let eff = EffectiveRule::from_single_rule(
+            let now = Utc::now();
+            let mut eff = EffectiveRule::from_single_rule(
                 &block.rule,
-                block.display_remaining_secs(Utc::now()),
+                block.display_remaining_secs(now),
             );
+            eff.locked_until_utc = match &block.lock_type {
+                LockType::UntilDate { lock_end_utc } => Some(*lock_end_utc),
+                LockType::Schedule { lock_end_utc, .. } => *lock_end_utc,
+                _ => None,
+            };
             let procs = WinProcessEnumerator::new().enumerate_processes()?;
             let wins = WinWindowEnumerator.enumerate_windows()?;
             let actions = evaluate_enforcement(&eff, &procs, &wins, std::process::id());
@@ -365,6 +442,12 @@ fn main() -> Result<()> {
                 block.id,
                 procs.len(),
                 wins.len()
+            );
+            println!(
+                "  Lock: {} (currently_blocking={}) | Unlock: {}",
+                format_lock_type(&block.lock_type, now),
+                block.is_actively_blocking(now),
+                format_unlock_method(&block.unlock_method),
             );
             if actions.is_empty() {
                 println!("  No processes or windows would be terminated/closed.");
@@ -450,6 +533,72 @@ mod tests {
 
         block.rule.youtube.as_mut().unwrap().channel_ids =
             vec!["UCxxxxxxxxxxxxxxxxxxxxxx".into()];
+        assert!(validate_block_syntax(&block).is_ok());
+    }
+
+    #[test]
+    fn formats_until_date_ongoing_schedule_and_human_cooldown() {
+        use chrono::TimeZone;
+        use shared::schema::ScheduleWindow;
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let until = Utc.with_ymd_and_hms(2026, 12, 18, 12, 30, 0).unwrap();
+
+        let until_str = format_lock_type(&LockType::UntilDate { lock_end_utc: until }, now);
+        assert!(until_str.contains("UntilDate"));
+        assert!(until_str.contains("2026-12-18 12:30 UTC"));
+        assert!(until_str.contains("2d 2h 30m"));
+
+        let ongoing_str = format_lock_type(
+            &LockType::Schedule {
+                windows: vec![ScheduleWindow {
+                    days: vec![],
+                    start_hhmm: "09:00".into(),
+                    end_hhmm: "24:00".into(),
+                    utc_offset_mins: 0,
+                }],
+                lock_end_utc: None,
+            },
+            now,
+        );
+        assert!(ongoing_str.contains("Schedule"));
+        assert!(ongoing_str.contains("ongoing"));
+
+        assert_eq!(
+            format_unlock_method(&UnlockMethod::Cooldown { wait_secs: 90_060 }),
+            "Cooldown(1d 1h 1m)"
+        );
+        assert_eq!(
+            format_unlock_method(&UnlockMethod::Cooldown { wait_secs: 30 }),
+            "Cooldown(30s)"
+        );
+
+        let mut block = BlockProfile {
+            id: "cd-sched".into(),
+            name: "CD Sched".into(),
+            enabled: false,
+            rule: BlockRule::default(),
+            lock_type: LockType::Schedule {
+                windows: vec![ScheduleWindow {
+                    days: vec![],
+                    start_hhmm: "09:00".into(),
+                    end_hhmm: "24:00".into(),
+                    utc_offset_mins: 0,
+                }],
+                lock_end_utc: None,
+            },
+            unlock_method: UnlockMethod::Cooldown { wait_secs: 4 },
+        };
+        assert!(validate_block_syntax(&block).is_err());
+
+        block.unlock_method = UnlockMethod::Cooldown {
+            wait_secs: 2_592_001,
+        };
+        assert!(validate_block_syntax(&block).is_err());
+
+        block.unlock_method = UnlockMethod::Cooldown {
+            wait_secs: 2_592_000,
+        };
         assert!(validate_block_syntax(&block).is_ok());
     }
 }

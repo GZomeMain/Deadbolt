@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -116,6 +116,7 @@ fn load_initial_state<P: shared::os::DataProtector>(
             last_sntp_verified_utc: None,
             wall_clock_tampered: false,
             fail_closed_tamper: false,
+            active_cooldowns: BTreeMap::new(),
         },
         StateLoadOutcome::Tampered(reason) => {
             eprintln!("CRITICAL: state tamper detected ({reason}); failing closed");
@@ -149,6 +150,7 @@ fn load_initial_state<P: shared::os::DataProtector>(
                 last_sntp_verified_utc: None,
                 wall_clock_tampered: true,
                 fail_closed_tamper: true,
+                active_cooldowns: BTreeMap::new(),
             }
         }
     }
