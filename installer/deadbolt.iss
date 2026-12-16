@@ -4,7 +4,7 @@
 
 #define MyAppName "Deadbolt"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.2"
+  #define MyAppVersion "0.3.0"
 #endif
 #define MyAppExeName "blocker-ui.exe"
 #define GeckoPolicyExtId "deadbolt@deadbolt.invalid"

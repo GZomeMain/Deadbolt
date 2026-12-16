@@ -9,10 +9,13 @@ default = []
 dev-bypass = ["shared/dev-bypass", "blocker-svc/dev-bypass"]
 
 [dependencies]
+async-channel = "2.5"
 blocker-svc = { path = "../blocker-svc" }
 chrono.workspace = true
-eframe.workspace = true
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component"] }
 hex.workspace = true
+raw-window-handle = "0.6"
+rust-embed = "8.14"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
