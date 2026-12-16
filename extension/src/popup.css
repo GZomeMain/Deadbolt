@@ -651,3 +651,262 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.popup-shell {
+  position: relative;
+}
+
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-icon {
+  width: 23px;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.active-rules-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.seg-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-row);
+  border-radius: 4px;
+}
+
+.seg-btn {
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.seg-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.seg-btn.is-active {
+  background: rgba(232, 93, 42, 0.16);
+  border-color: var(--accent-vermilion);
+  color: var(--text-primary);
+}
+
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.quick-lock-subhint {
+  display: block;
+  margin-top: 3px;
+}
+
+.ql-until-pane {
+  margin-top: 7px;
+}
+
+.until-input-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.until-input-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.input-date,
+.input-time {
+  height: 28px;
+  padding: 0 8px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-input);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.input-date {
+  width: 108px;
+}
+
+.input-time {
+  width: 64px;
+}
+
+.input-date:focus,
+.input-time:focus {
+  border-color: var(--accent-vermilion);
+}
+
+.until-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.btn-chip {
+  height: 21px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.ql-domains-row {
+  margin-top: 7px;
+}
+
+.site-until-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-row);
+}
+
+.current-yt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-row);
+}
+
+.current-yt-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profiles-search-wrap {
+  margin-top: 7px;
+}
+
+.input-search {
+  width: 100%;
+  height: 25px;
+  font-size: 11.5px;
+}
+
+.calendar-popover {
+  position: fixed;
+  z-index: 999;
+  width: 232px;
+  padding: 9px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-btn-hover);
+  border-radius: 7px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+}
+
+.cal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.cal-month-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.cal-nav-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid var(--border-row);
+  background: var(--bg-row);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.cal-nav-btn:hover {
+  background: var(--bg-btn-hover);
+}
+
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  margin-bottom: 4px;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.cal-day {
+  height: 25px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.cal-day:hover:not(:disabled) {
+  background: var(--bg-btn-hover);
+}
+
+.cal-day.is-today {
+  border-color: var(--border-btn-hover);
+}
+
+.cal-day.is-selected {
+  background: var(--accent-vermilion);
+  border-color: var(--accent-vermilion-hover);
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.cal-day:disabled {
+  color: var(--text-muted);
+  opacity: 0.4;
+  cursor: default;
+}
+
+.cal-day-empty {
+  height: 25px;
+}

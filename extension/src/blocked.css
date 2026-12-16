@@ -98,6 +98,33 @@ p {
   margin-bottom: 12px;
 }
 
+.countdown-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.until-target {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.actions-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.btn-ghost:hover {
+  color: var(--text-primary);
+}
+
 .countdown-label {
   font-size: 10.5px;
   font-weight: 700;

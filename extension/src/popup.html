@@ -21,9 +21,12 @@
           <span id="brand-subtitle" class="brand-subtitle">ENFORCER</span>
         </div>
       </div>
-      <div id="conn-badge" class="conn-badge conn-disconnected" title="Deadbolt service connection">
-        <span class="conn-dot"></span>
-        <span id="conn-label">DISCONNECTED</span>
+      <div class="topbar-right">
+        <button id="sync-refresh-btn" type="button" class="btn btn-mini btn-icon" title="Refresh sync state" aria-label="Refresh sync state">↻</button>
+        <div id="conn-badge" class="conn-badge conn-disconnected" title="Deadbolt service connection">
+          <span class="conn-dot"></span>
+          <span id="conn-label">DISCONNECTED</span>
+        </div>
       </div>
     </header>
 
@@ -37,6 +40,7 @@
           <div id="primary-countdown" class="countdown-hero">00:00:00</div>
           <div id="summary-meta" class="summary-meta">No active lock</div>
         </div>
+        <div id="active-rules-chips" class="active-rules-chips" hidden></div>
         <div class="hero-progress">
           <div id="hero-progress-fill" class="hero-progress-fill"></div>
         </div>
@@ -49,7 +53,7 @@
               class="input-mini"
               type="number"
               min="1"
-              max="10080"
+              max="43200"
               step="1"
               value="30"
               inputmode="numeric"
@@ -74,23 +78,117 @@
               <option value="60">1h</option>
               <option value="120">2h</option>
               <option value="240">4h</option>
+              <option value="1440">24h</option>
+              <option value="until">Until Date</option>
             </select>
             <button id="block-current-site-btn" type="button" class="btn btn-start">Block Site</button>
           </div>
+        </div>
+        <div id="site-until-row" class="site-until-row" hidden>
+          <input
+            id="site-until-date"
+            class="input-date"
+            type="text"
+            inputmode="numeric"
+            placeholder="dd/mm/yyyy"
+            maxlength="10"
+            autocomplete="off"
+            aria-label="Block site target date (dd/mm/yyyy)"
+          />
+          <input
+            id="site-until-time"
+            class="input-time"
+            type="text"
+            inputmode="numeric"
+            placeholder="23:59"
+            maxlength="5"
+            autocomplete="off"
+            aria-label="Block site target time (HH:MM)"
+          />
+        </div>
+        <div id="current-yt-row" class="current-yt-row" hidden>
+          <span id="current-yt-label" class="current-yt-label">YouTube channel</span>
+          <button id="block-yt-channel-btn" type="button" class="btn btn-mini btn-start">Block Channel</button>
         </div>
       </section>
 
       <section class="panel quick-lock-panel">
         <div class="section-row">
           <span class="section-label">QUICK LOCK</span>
-          <span id="quick-lock-hint" class="section-hint">Instant strict lock</span>
+          <div class="seg-track" role="tablist" aria-label="Quick Lock mode">
+            <button id="ql-mode-duration" type="button" class="seg-btn is-active">Duration</button>
+            <button id="ql-mode-until" type="button" class="seg-btn">Until Date</button>
+          </div>
         </div>
-        <div class="preset-grid">
-          <button type="button" class="btn btn-preset" data-minutes="15">15m</button>
-          <button type="button" class="btn btn-preset" data-minutes="30">30m</button>
-          <button type="button" class="btn btn-preset" data-minutes="60">1h</button>
-          <button type="button" class="btn btn-preset" data-minutes="120">2h</button>
+        <span id="quick-lock-hint" class="section-hint quick-lock-subhint">Instant strict lock</span>
+
+        <div id="ql-duration-pane">
+          <div class="preset-grid">
+            <button type="button" class="btn btn-preset" data-minutes="15">15m</button>
+            <button type="button" class="btn btn-preset" data-minutes="30">30m</button>
+            <button type="button" class="btn btn-preset" data-minutes="60">1h</button>
+            <button type="button" class="btn btn-preset" data-minutes="120">2h</button>
+          </div>
+          <form id="custom-quick-lock-form" class="custom-lock-row">
+            <input
+              id="custom-minutes-input"
+              class="input-field"
+              type="number"
+              min="1"
+              max="43200"
+              step="1"
+              inputmode="numeric"
+              placeholder="Custom mins (1–43200)"
+              aria-label="Custom lock duration in minutes"
+            />
+            <button id="custom-lock-btn" type="submit" class="btn btn-primary">Lock</button>
+          </form>
         </div>
+
+        <div id="ql-until-pane" class="ql-until-pane" hidden>
+          <div class="until-input-wrap">
+            <div class="until-input-row">
+              <input
+                id="ql-until-date"
+                class="input-date"
+                type="text"
+                inputmode="numeric"
+                placeholder="dd/mm/yyyy"
+                maxlength="10"
+                autocomplete="off"
+                aria-label="Target date (dd/mm/yyyy)"
+              />
+              <input
+                id="ql-until-time"
+                class="input-time"
+                type="text"
+                inputmode="numeric"
+                placeholder="23:59"
+                maxlength="5"
+                autocomplete="off"
+                aria-label="Target time (HH:MM)"
+              />
+              <button id="ql-until-submit" type="button" class="btn btn-primary">Lock Until</button>
+            </div>
+            <div class="until-chips">
+              <button type="button" class="btn btn-chip" data-until-preset="tonight">Tonight</button>
+              <button type="button" class="btn btn-chip" data-until-preset="tomorrow9">Tomorrow 09:00</button>
+              <button type="button" class="btn btn-chip" data-until-preset="3d">+3d</button>
+              <button type="button" class="btn btn-chip" data-until-preset="7d">+7d</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ql-domains-row">
+          <input
+            id="ql-domains-input"
+            class="input-field"
+            type="text"
+            placeholder="Block sites (e.g. reddit.com, x.com)"
+            aria-label="Websites to block in Quick Lock"
+          />
+        </div>
+
         <div class="quick-toggles">
           <label class="toggle-chip">
             <input id="ql-shorts" type="checkbox" checked />
@@ -98,27 +196,21 @@
           </label>
           <label class="toggle-chip">
             <input id="ql-home" type="checkbox" checked />
-            <span>Home Feed</span>
+            <span>Home</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="ql-search" type="checkbox" />
+            <span>Search</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="ql-live" type="checkbox" />
+            <span>Live</span>
           </label>
           <label class="toggle-chip">
             <input id="ql-pip" type="checkbox" />
             <span>No PiP</span>
           </label>
         </div>
-        <form id="custom-quick-lock-form" class="custom-lock-row">
-          <input
-            id="custom-minutes-input"
-            class="input-field"
-            type="number"
-            min="1"
-            max="1440"
-            step="1"
-            inputmode="numeric"
-            placeholder="Custom mins (1–1440)"
-            aria-label="Custom lock duration in minutes"
-          />
-          <button id="custom-lock-btn" type="submit" class="btn btn-primary">Lock</button>
-        </form>
       </section>
 
       <div id="feedback-banner" class="feedback-banner" role="status" hidden></div>
@@ -128,11 +220,32 @@
           <span class="section-label">SAVED PROFILES</span>
           <span id="profiles-count" class="section-hint">0</span>
         </div>
+        <div id="profiles-search-wrap" class="profiles-search-wrap" hidden>
+          <input
+            id="profiles-search-input"
+            class="input-field input-search"
+            type="text"
+            placeholder="Filter profiles…"
+            aria-label="Filter saved profiles"
+          />
+        </div>
         <div id="profiles-list" class="profiles-list">
           <div class="empty-state">Waiting for Deadbolt service sync…</div>
         </div>
       </section>
     </main>
+
+    <div id="calendar-popover" class="calendar-popover" hidden>
+      <div class="cal-header">
+        <button id="cal-prev-month" type="button" class="cal-nav-btn" aria-label="Previous month">‹</button>
+        <span id="cal-month-label" class="cal-month-label">December 2026</span>
+        <button id="cal-next-month" type="button" class="cal-nav-btn" aria-label="Next month">›</button>
+      </div>
+      <div class="cal-weekdays">
+        <span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span><span>Su</span>
+      </div>
+      <div id="cal-grid" class="cal-grid"></div>
+    </div>
 
     <footer class="footerbar">
       <span id="footer-meta" class="footer-meta">v0</span>

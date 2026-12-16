@@ -6,7 +6,12 @@ import type {
 } from "./shared/popup-protocol";
 import {
   formatCountdown,
+  formatDmyLive,
+  formatShortLocalDateTime,
   isSyncStale,
+  monthCalendarCells,
+  normalizeDmyOnBlur,
+  parseDmyHmToUtcIso,
   parseQuickLockMinutes,
   tickRemainingSecs,
 } from "./shared/popup-utils";
@@ -39,10 +44,19 @@ let zeroRefreshTriggeredForSync: number | null = null;
 let feedbackTimer: number | null = null;
 let activeTabDomain: string | null = null;
 let activeTabUrl: string | null = null;
+let activeTabId: number | null = null;
+let activeYtChannel: { channelId: string | null; handle: string | null } | null = null;
 let lastRenderedProfilesSig = "";
+let quickLockMode: "duration" | "until" = "duration";
+let profileSearchQuery = "";
+
+type CalendarTarget = "ql" | "site";
+let calendarTarget: CalendarTarget | null = null;
+let calendarYear = new Date().getFullYear();
+let calendarMonth = new Date().getMonth() + 1;
 
 interface DurationPref {
-  mode: string; // "default" | "15" | "30" | "60" | "120" | "240" | "custom"
+  mode: string;
   customMins: string;
 }
 
@@ -50,12 +64,14 @@ const profileDurationPrefs = new Map<string, DurationPref>();
 const profileExtendMins = new Map<string, string>();
 
 const brandSubtitleEl = document.getElementById("brand-subtitle");
+const syncRefreshBtn = document.getElementById("sync-refresh-btn") as HTMLButtonElement | null;
 const connBadgeEl = document.getElementById("conn-badge");
 const connLabelEl = document.getElementById("conn-label");
 const summaryPanelEl = document.getElementById("active-summary");
 const summaryPillEl = document.getElementById("summary-state-pill");
 const primaryCountdownEl = document.getElementById("primary-countdown");
 const summaryMetaEl = document.getElementById("summary-meta");
+const activeRulesChipsEl = document.getElementById("active-rules-chips");
 const heroProgressFillEl = document.getElementById("hero-progress-fill");
 const heroExtendRowEl = document.getElementById("hero-extend-row");
 const heroExtend15mBtn = document.getElementById("hero-extend-15m") as HTMLButtonElement | null;
@@ -67,21 +83,63 @@ const currentSitePanelEl = document.getElementById("current-site-panel");
 const currentSiteHostEl = document.getElementById("current-site-host");
 const blockSiteDurationEl = document.getElementById("block-site-duration") as HTMLSelectElement | null;
 const blockCurrentSiteBtn = document.getElementById("block-current-site-btn") as HTMLButtonElement | null;
+const siteUntilRowEl = document.getElementById("site-until-row");
+const siteUntilDateEl = document.getElementById("site-until-date") as HTMLInputElement | null;
+const siteUntilTimeEl = document.getElementById("site-until-time") as HTMLInputElement | null;
+const currentYtRowEl = document.getElementById("current-yt-row");
+const currentYtLabelEl = document.getElementById("current-yt-label");
+const blockYtChannelBtn = document.getElementById("block-yt-channel-btn") as HTMLButtonElement | null;
 const quickLockHintEl = document.getElementById("quick-lock-hint");
+const qlModeDurationBtn = document.getElementById("ql-mode-duration") as HTMLButtonElement | null;
+const qlModeUntilBtn = document.getElementById("ql-mode-until") as HTMLButtonElement | null;
+const qlDurationPaneEl = document.getElementById("ql-duration-pane");
+const qlUntilPaneEl = document.getElementById("ql-until-pane");
+const qlUntilDateEl = document.getElementById("ql-until-date") as HTMLInputElement | null;
+const qlUntilTimeEl = document.getElementById("ql-until-time") as HTMLInputElement | null;
+const qlUntilSubmitBtn = document.getElementById("ql-until-submit") as HTMLButtonElement | null;
+const qlDomainsInputEl = document.getElementById("ql-domains-input") as HTMLInputElement | null;
 const qlShortsEl = document.getElementById("ql-shorts") as HTMLInputElement | null;
 const qlHomeEl = document.getElementById("ql-home") as HTMLInputElement | null;
+const qlSearchEl = document.getElementById("ql-search") as HTMLInputElement | null;
+const qlLiveEl = document.getElementById("ql-live") as HTMLInputElement | null;
 const qlPipEl = document.getElementById("ql-pip") as HTMLInputElement | null;
 const feedbackBannerEl = document.getElementById("feedback-banner");
 const profilesCountEl = document.getElementById("profiles-count");
+const profilesSearchWrapEl = document.getElementById("profiles-search-wrap");
+const profilesSearchInputEl = document.getElementById("profiles-search-input") as HTMLInputElement | null;
 const profilesListEl = document.getElementById("profiles-list");
 const customFormEl = document.getElementById("custom-quick-lock-form") as HTMLFormElement | null;
 const customInputEl = document.getElementById("custom-minutes-input") as HTMLInputElement | null;
 const customBtnEl = document.getElementById("custom-lock-btn") as HTMLButtonElement | null;
 const footerMetaEl = document.getElementById("footer-meta");
 const openAppBtn = document.getElementById("open-app-btn") as HTMLButtonElement | null;
+const calendarPopoverEl = document.getElementById("calendar-popover");
+const calPrevMonthBtn = document.getElementById("cal-prev-month") as HTMLButtonElement | null;
+const calNextMonthBtn = document.getElementById("cal-next-month") as HTMLButtonElement | null;
+const calMonthLabelEl = document.getElementById("cal-month-label");
+const calGridEl = document.getElementById("cal-grid");
 const presetButtons = Array.from(
   document.querySelectorAll<HTMLButtonElement>(".btn-preset[data-minutes]")
 );
+const untilPresetChips = Array.from(
+  document.querySelectorAll<HTMLButtonElement>(".btn-chip[data-until-preset]")
+);
+
+function formatLocalDmy(d: Date): string {
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = String(d.getFullYear()).padStart(4, "0");
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function initDefaultUntilInputs(): void {
+  const tomorrow = new Date(Date.now() + 86_400_000);
+  const defDate = formatLocalDmy(tomorrow);
+  if (qlUntilDateEl && !qlUntilDateEl.value) qlUntilDateEl.value = defDate;
+  if (qlUntilTimeEl && !qlUntilTimeEl.value) qlUntilTimeEl.value = "09:00";
+  if (siteUntilDateEl && !siteUntilDateEl.value) siteUntilDateEl.value = defDate;
+  if (siteUntilTimeEl && !siteUntilTimeEl.value) siteUntilTimeEl.value = "23:59";
+}
 
 function setFeedback(text: string | null, kind: "success" | "error" | "info" = "info"): void {
   if (!feedbackBannerEl) return;
@@ -121,15 +179,21 @@ function getProfileBaseSecs(p: BlockProfileSummary): number {
 }
 
 function shouldProfileTick(p: BlockProfileSummary): boolean {
-  return p.locked && p.lock_type !== "allowance";
+  return p.locked && p.lock_type !== "allowance" && !p.is_ongoing_schedule;
 }
 
-function computeHeroBaseSecs(state: PopupStateSnapshot): { baseSecs: number; shouldTick: boolean } {
+function computeHeroBaseSecs(state: PopupStateSnapshot): {
+  baseSecs: number;
+  shouldTick: boolean;
+  isOngoing: boolean;
+} {
   let maxSecs = 0;
   let anyTick = false;
+  let anyLocked = false;
 
   for (const p of state.profiles) {
     if (!p.locked) continue;
+    anyLocked = true;
     if (p.lock_type === "allowance" && !p.actively_blocking) continue;
     const secs = getProfileBaseSecs(p);
     if (secs >= maxSecs) {
@@ -146,12 +210,20 @@ function computeHeroBaseSecs(state: PopupStateSnapshot): { baseSecs: number; sho
     anyTick = true;
   }
 
-  return { baseSecs: maxSecs, shouldTick: anyTick };
+  return {
+    baseSecs: maxSecs,
+    shouldTick: anyTick,
+    isOngoing: (anyLocked || isRuleLocked(state.activeRule)) && maxSecs === 0,
+  };
 }
 
 function findPrimaryExtendableProfile(state: PopupStateSnapshot): BlockProfileSummary | null {
   const lockedExtendable = state.profiles.filter(
-    (p) => p.locked && p.can_extend !== false && p.lock_type !== "allowance"
+    (p) =>
+      p.locked &&
+      p.can_extend !== false &&
+      p.lock_type !== "allowance" &&
+      !p.is_ongoing_schedule
   );
   if (lockedExtendable.length === 0) return null;
   lockedExtendable.sort((a, b) => getProfileBaseSecs(b) - getProfileBaseSecs(a));
@@ -201,6 +273,9 @@ function renderConnectionHeader(state: PopupStateSnapshot, nowMs: number): void 
       connBadgeEl.title = "Connected to Deadbolt service";
     }
   }
+  if (syncRefreshBtn) {
+    syncRefreshBtn.disabled = commandInFlight;
+  }
 
   if (brandSubtitleEl) {
     const lockedCount = state.profiles.filter((p) => p.locked).length;
@@ -247,13 +322,55 @@ function renderSummary(state: PopupStateSnapshot, nowMs: number): void {
     }
   }
 
-  const { baseSecs, shouldTick } = computeHeroBaseSecs(state);
+  const { baseSecs, shouldTick, isOngoing } = computeHeroBaseSecs(state);
   if (primaryCountdownEl) {
     primaryCountdownEl.dataset.baseSecs = String(baseSecs);
     primaryCountdownEl.dataset.shouldTick = shouldTick ? "1" : "0";
-    primaryCountdownEl.textContent = formatCountdown(
-      tickRemainingSecs(baseSecs, state.lastSyncAtMs, nowMs, shouldTick)
-    );
+    primaryCountdownEl.dataset.isOngoing = isOngoing ? "1" : "0";
+    primaryCountdownEl.textContent = isOngoing
+      ? "SCHEDULED"
+      : formatCountdown(tickRemainingSecs(baseSecs, state.lastSyncAtMs, nowMs, shouldTick));
+  }
+
+  if (activeRulesChipsEl) {
+    activeRulesChipsEl.replaceChildren();
+    const rule = state.activeRule;
+    if (effectiveLocked && rule) {
+      const chips: string[] = [];
+      if (rule.websites?.domains?.length) {
+        const label = rule.websites.mode === "allowlist" ? "allowed sites" : "sites";
+        chips.push(`${rule.websites.domains.length} ${label}`);
+      }
+      if (rule.youtube) {
+        const ytParts: string[] = [];
+        if (rule.youtube.block_shorts) ytParts.push("Shorts");
+        if (rule.youtube.block_home_feed) ytParts.push("Home");
+        if (rule.youtube.block_search) ytParts.push("Search");
+        if (rule.youtube.block_live) ytParts.push("Live");
+        if (rule.youtube.channel_ids.length || rule.youtube.handles.length) {
+          ytParts.push(
+            `${rule.youtube.channel_ids.length + rule.youtube.handles.length} ch`
+          );
+        }
+        chips.push(ytParts.length ? `YT: ${ytParts.join(" · ")}` : "YT active");
+      }
+      if (rule.blocked_exes?.length) {
+        chips.push(`${rule.blocked_exes.length} apps`);
+      }
+      if (rule.block_pip) {
+        chips.push("No PiP");
+      }
+      if (chips.length > 0) {
+        activeRulesChipsEl.hidden = false;
+        for (const c of chips) {
+          activeRulesChipsEl.appendChild(createEl("span", "tag tag-muted", c));
+        }
+      } else {
+        activeRulesChipsEl.hidden = true;
+      }
+    } else {
+      activeRulesChipsEl.hidden = true;
+    }
   }
 
   if (heroProgressFillEl) {
@@ -299,10 +416,15 @@ function renderSummary(state: PopupStateSnapshot, nowMs: number): void {
       summaryMetaEl.textContent = "No active lock";
     } else if (activeProfiles.length > 0) {
       const blockingCount = activeProfiles.filter((p) => p.actively_blocking).length;
-      summaryMetaEl.textContent =
-        blockingCount > 0
-          ? `${blockingCount} enforcing · ${activeProfiles.length} locked`
-          : `${activeProfiles.length} locked profile${activeProfiles.length > 1 ? "s" : ""}`;
+      const untilStr = formatShortLocalDateTime(state.activeRule?.locked_until_utc);
+      if (untilStr && activeProfiles.some((p) => p.lock_type === "until_date")) {
+        summaryMetaEl.textContent = `Until ${untilStr}`;
+      } else {
+        summaryMetaEl.textContent =
+          blockingCount > 0
+            ? `${blockingCount} enforcing · ${activeProfiles.length} locked`
+            : `${activeProfiles.length} locked profile${activeProfiles.length > 1 ? "s" : ""}`;
+      }
     } else {
       summaryMetaEl.textContent = "Strict lock active";
     }
@@ -352,16 +474,22 @@ function renderSummary(state: PopupStateSnapshot, nowMs: number): void {
     if (activeProfiles.length <= 1 && highlightRows.length === 0) break;
     const row = createEl("div", "highlight-item");
     row.appendChild(createEl("span", "highlight-name", p.name));
-    const base = getProfileBaseSecs(p);
-    const tick = shouldProfileTick(p);
-    const val = createEl(
-      "span",
-      "highlight-value js-tick",
-      formatCountdown(tickRemainingSecs(base, state.lastSyncAtMs, nowMs, tick))
-    );
-    val.dataset.baseSecs = String(base);
-    val.dataset.shouldTick = tick ? "1" : "0";
-    row.appendChild(val);
+    if (p.is_ongoing_schedule) {
+      row.appendChild(
+        createEl("span", "highlight-value", p.actively_blocking ? "ACTIVE" : "ONGOING")
+      );
+    } else {
+      const base = getProfileBaseSecs(p);
+      const tick = shouldProfileTick(p);
+      const val = createEl(
+        "span",
+        "highlight-value js-tick",
+        formatCountdown(tickRemainingSecs(base, state.lastSyncAtMs, nowMs, tick))
+      );
+      val.dataset.baseSecs = String(base);
+      val.dataset.shouldTick = tick ? "1" : "0";
+      row.appendChild(val);
+    }
     highlightRows.push(row);
   }
 
@@ -389,43 +517,99 @@ function renderCurrentSiteCard(state: PopupStateSnapshot): void {
     state.activeRule?.websites &&
     evaluateWebsiteAccess(state.activeRule.websites, activeTabUrl).action === "block";
 
+  const qlRunning = state.profiles.some((p) => p.id === "quick-lock" && p.locked);
+
   if (alreadyBlocked) {
     if (blockSiteDurationEl) blockSiteDurationEl.hidden = true;
+    if (siteUntilRowEl) siteUntilRowEl.hidden = true;
     blockCurrentSiteBtn.textContent = "Blocked";
     blockCurrentSiteBtn.disabled = true;
   } else {
-    const qlRunning = state.profiles.some((p) => p.id === "quick-lock" && p.locked);
     if (blockSiteDurationEl) {
       blockSiteDurationEl.hidden = qlRunning;
       blockSiteDurationEl.disabled = commandInFlight || !state.connected;
     }
+    if (siteUntilRowEl) {
+      siteUntilRowEl.hidden = qlRunning || blockSiteDurationEl?.value !== "until";
+    }
     blockCurrentSiteBtn.textContent = qlRunning ? "Add to Quick Lock" : "Block Site";
     blockCurrentSiteBtn.disabled = commandInFlight || !state.connected;
+  }
+
+  if (currentYtRowEl && currentYtLabelEl && blockYtChannelBtn) {
+    const chId = activeYtChannel?.channelId;
+    const chHandle = activeYtChannel?.handle;
+    if (activeTabDomain.endsWith("youtube.com") && (chId || chHandle)) {
+      currentYtRowEl.hidden = false;
+      currentYtLabelEl.textContent = chHandle ?? chId ?? "YouTube channel";
+      const alreadyBlockedYt =
+        isRuleLocked(state.activeRule) &&
+        state.activeRule?.youtube?.mode === "blocklist" &&
+        ((chId && state.activeRule.youtube.channel_ids.includes(chId)) ||
+          (chHandle && state.activeRule.youtube.handles.includes(chHandle)));
+      blockYtChannelBtn.textContent = alreadyBlockedYt
+        ? "Channel Blocked"
+        : qlRunning
+        ? "+ Block Channel"
+        : "Block Channel";
+      blockYtChannelBtn.disabled = Boolean(alreadyBlockedYt) || commandInFlight || !state.connected;
+    } else {
+      currentYtRowEl.hidden = true;
+    }
   }
 }
 
 function renderQuickLockControls(state: PopupStateSnapshot): void {
   const disabled = commandInFlight || !state.connected;
+  const qlProfile = state.profiles.find((p) => p.id === "quick-lock" && p.locked);
+  const qlRunning = Boolean(qlProfile);
+
+  if (qlProfile) {
+    quickLockMode = qlProfile.lock_type === "until_date" ? "until" : "duration";
+  }
+
+  if (qlModeDurationBtn && qlModeUntilBtn) {
+    qlModeDurationBtn.classList.toggle("is-active", quickLockMode === "duration");
+    qlModeUntilBtn.classList.toggle("is-active", quickLockMode === "until");
+    qlModeDurationBtn.disabled = disabled || qlRunning;
+    qlModeUntilBtn.disabled = disabled || qlRunning;
+  }
+
+  if (qlDurationPaneEl) qlDurationPaneEl.hidden = quickLockMode !== "duration";
+  if (qlUntilPaneEl) qlUntilPaneEl.hidden = quickLockMode !== "until";
+
   for (const btn of presetButtons) {
     btn.disabled = disabled;
   }
+  for (const chip of untilPresetChips) {
+    chip.disabled = disabled;
+  }
   if (customInputEl) customInputEl.disabled = disabled;
   if (customBtnEl) customBtnEl.disabled = disabled;
+  if (qlUntilDateEl) qlUntilDateEl.disabled = disabled;
+  if (qlUntilTimeEl) qlUntilTimeEl.disabled = disabled;
+  if (qlUntilSubmitBtn) qlUntilSubmitBtn.disabled = disabled;
+  if (qlDomainsInputEl) qlDomainsInputEl.disabled = disabled;
   if (qlShortsEl) qlShortsEl.disabled = disabled;
   if (qlHomeEl) qlHomeEl.disabled = disabled;
+  if (qlSearchEl) qlSearchEl.disabled = disabled;
+  if (qlLiveEl) qlLiveEl.disabled = disabled;
   if (qlPipEl) qlPipEl.disabled = disabled;
 
-  const qlRunning = state.profiles.some((p) => p.id === "quick-lock" && p.locked);
   if (quickLockHintEl) {
     quickLockHintEl.textContent = qlRunning
-      ? "Extends active Quick Lock"
+      ? quickLockMode === "until"
+        ? "Extends active Quick Lock target date"
+        : "Extends active Quick Lock"
       : "Synced with Deadbolt app";
   }
 }
 
 function buildProfileSubline(p: BlockProfileSummary): HTMLElement {
   const sub = createEl("div", "profile-subline");
-  sub.appendChild(createEl("span", "tag tag-muted", p.lock_type.toUpperCase()));
+  const typeLabel =
+    p.lock_type === "until_date" ? "UNTIL DATE" : p.lock_type.toUpperCase();
+  sub.appendChild(createEl("span", "tag tag-muted", typeLabel));
 
   const um = unlockKindBadge(p.unlock_kind);
   sub.appendChild(createEl("span", um.cls, um.label));
@@ -462,6 +646,29 @@ function buildProfileSubline(p: BlockProfileSummary): HTMLElement {
         createEl("span", undefined, `Budget: ${formatCountdown(p.allowance_daily_budget_secs)}`)
       );
     }
+  } else if (p.lock_type === "until_date") {
+    const endLabel = formatShortLocalDateTime(p.lock_end_utc);
+    if (p.locked) {
+      sub.appendChild(createEl("span", "tag tag-vermilion", "LOCKED"));
+    }
+    if (endLabel) {
+      sub.appendChild(createEl("span", undefined, endLabel));
+    } else if (!p.locked) {
+      sub.appendChild(createEl("span", undefined, "Ready"));
+    }
+  } else if (p.is_ongoing_schedule) {
+    if (p.locked) {
+      sub.appendChild(
+        createEl(
+          "span",
+          p.actively_blocking ? "tag tag-vermilion" : "tag tag-ochre",
+          p.actively_blocking ? "BLOCKING" : "ARMED"
+        )
+      );
+      sub.appendChild(createEl("span", "tag tag-muted", "ONGOING"));
+    } else {
+      sub.appendChild(createEl("span", undefined, "Ongoing"));
+    }
   } else if (p.locked) {
     sub.appendChild(
       createEl(
@@ -486,7 +693,13 @@ function formatSavedDurationLabel(p: BlockProfileSummary): string {
       : `Saved (${Math.max(1, Math.floor(eff / 60))}m)`;
   }
   if (p.lock_type === "schedule") {
-    return "Saved (24h)";
+    if (p.is_ongoing_schedule) return "Ongoing";
+    const endLabel = formatShortLocalDateTime(p.lock_end_utc);
+    return endLabel ? `Until ${endLabel}` : "Saved (24h)";
+  }
+  if (p.lock_type === "until_date") {
+    const endLabel = formatShortLocalDateTime(p.lock_end_utc);
+    return endLabel ? `Until ${endLabel}` : "Target Date";
   }
   if (p.lock_type === "routine") {
     const rSecs = p.routine_phase_remaining_secs ?? secs;
@@ -499,19 +712,28 @@ function parseOverrideMinutes(raw: string): number | null {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) return null;
   const mins = Number.parseInt(trimmed, 10);
-  if (!Number.isFinite(mins) || mins < 1 || mins > 10080) return null;
+  if (!Number.isFinite(mins) || mins < 1 || mins > 43200) return null;
   return mins;
 }
 
 function computeProfilesSignature(state: PopupStateSnapshot): string {
-  return state.profiles
-    .map((p) => `${p.id}:${p.locked ? 1 : 0}:${p.actively_blocking ? 1 : 0}:${p.lock_type}`)
-    .join("|");
+  return (
+    `${profileSearchQuery}|` +
+    state.profiles
+      .map(
+        (p) =>
+          `${p.id}:${p.locked ? 1 : 0}:${p.actively_blocking ? 1 : 0}:${p.lock_type}:${p.lock_end_utc ?? ""}`
+      )
+      .join("|")
+  );
 }
 
 function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
   if (profilesCountEl) {
     profilesCountEl.textContent = String(state.profiles.length);
+  }
+  if (profilesSearchWrapEl) {
+    profilesSearchWrapEl.hidden = state.profiles.length <= 4;
   }
   if (!profilesListEl) return;
 
@@ -522,26 +744,37 @@ function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
     profilesListEl.contains(activeEl) &&
     sig === lastRenderedProfilesSig
   ) {
-    // Keep active select/input focused during periodic syncs without rebuilding DOM.
     return;
   }
   lastRenderedProfilesSig = sig;
 
   profilesListEl.replaceChildren();
-  if (state.profiles.length === 0) {
+  const q = profileSearchQuery.trim().toLowerCase();
+  const visibleProfiles = q
+    ? state.profiles.filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          p.id.toLowerCase().includes(q) ||
+          (p.target_summary ?? "").toLowerCase().includes(q)
+      )
+    : state.profiles;
+
+  if (visibleProfiles.length === 0) {
     profilesListEl.appendChild(
       createEl(
         "div",
         "empty-state",
         state.connected
-          ? "No saved profiles configured yet."
+          ? state.profiles.length === 0
+            ? "No saved profiles configured yet."
+            : "No matching profiles."
           : "Connect Deadbolt service to load profiles."
       )
     );
     return;
   }
 
-  for (const profile of state.profiles) {
+  for (const profile of visibleProfiles) {
     const row = createEl("div", `profile-row${profile.locked ? " is-locked" : ""}`);
 
     const info = createEl("div", "profile-info");
@@ -553,7 +786,13 @@ function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
     }
     info.appendChild(buildProfileSubline(profile));
 
-    if (!profile.locked && profile.lock_type !== "allowance") {
+    const hideDurationSelect =
+      profile.locked ||
+      profile.lock_type === "allowance" ||
+      profile.lock_type === "until_date" ||
+      Boolean(profile.is_ongoing_schedule);
+
+    if (!hideDurationSelect) {
       const pref = profileDurationPrefs.get(profile.id) ?? {
         mode: "default",
         customMins: "45",
@@ -586,7 +825,7 @@ function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
       const customInput = document.createElement("input");
       customInput.type = "number";
       customInput.min = "1";
-      customInput.max = "10080";
+      customInput.max = "43200";
       customInput.step = "1";
       customInput.placeholder = "min";
       customInput.className = "input-mini";
@@ -615,18 +854,32 @@ function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
 
     const actions = createEl("div", "profile-actions");
     if (profile.locked) {
-      const base = getProfileBaseSecs(profile);
-      const tick = shouldProfileTick(profile);
-      const countdown = createEl(
-        "span",
-        "countdown-cell js-tick",
-        formatCountdown(tickRemainingSecs(base, state.lastSyncAtMs, nowMs, tick))
-      );
-      countdown.dataset.baseSecs = String(base);
-      countdown.dataset.shouldTick = tick ? "1" : "0";
-      actions.appendChild(countdown);
+      if (profile.is_ongoing_schedule) {
+        actions.appendChild(
+          createEl(
+            "span",
+            "countdown-cell",
+            profile.actively_blocking ? "ACTIVE" : "ONGOING"
+          )
+        );
+      } else {
+        const base = getProfileBaseSecs(profile);
+        const tick = shouldProfileTick(profile);
+        const countdown = createEl(
+          "span",
+          "countdown-cell js-tick",
+          formatCountdown(tickRemainingSecs(base, state.lastSyncAtMs, nowMs, tick))
+        );
+        countdown.dataset.baseSecs = String(base);
+        countdown.dataset.shouldTick = tick ? "1" : "0";
+        actions.appendChild(countdown);
+      }
 
-      if (profile.can_extend !== false && profile.lock_type !== "allowance") {
+      if (
+        profile.can_extend !== false &&
+        profile.lock_type !== "allowance" &&
+        !profile.is_ongoing_schedule
+      ) {
         const extRow = createEl("div", "profile-extend-row");
         const extBtn = createEl("button", "btn btn-mini", "+15m");
         extBtn.type = "button";
@@ -638,7 +891,7 @@ function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
         const extInput = document.createElement("input");
         extInput.type = "number";
         extInput.min = "1";
-        extInput.max = "10080";
+        extInput.max = "43200";
         extInput.step = "1";
         extInput.placeholder = "min";
         extInput.className = "input-mini";
@@ -656,7 +909,7 @@ function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
         customExtBtn.addEventListener("click", () => {
           const mins = parseOverrideMinutes(extInput.value);
           if (mins === null) {
-            setFeedback("Enter extend minutes between 1 and 10080.", "error");
+            setFeedback("Enter extend minutes between 1 and 43200.", "error");
             extInput.focus();
             return;
           }
@@ -683,6 +936,85 @@ function renderProfiles(state: PopupStateSnapshot, nowMs: number): void {
   }
 }
 
+function closeCalendarPopover(): void {
+  calendarTarget = null;
+  if (calendarPopoverEl) {
+    calendarPopoverEl.hidden = true;
+  }
+}
+
+function getTargetDateInput(target: CalendarTarget): HTMLInputElement | null {
+  return target === "ql" ? qlUntilDateEl : siteUntilDateEl;
+}
+
+function openCalendarFor(target: CalendarTarget): void {
+  const input = getTargetDateInput(target);
+  if (!input || input.disabled || !calendarPopoverEl) return;
+  calendarTarget = target;
+
+  const norm = normalizeDmyOnBlur(input.value);
+  if (norm) {
+    const [, mm, yyyy] = norm.split("/").map((n) => Number.parseInt(n, 10));
+    calendarYear = yyyy;
+    calendarMonth = mm;
+  } else {
+    const now = new Date();
+    calendarYear = now.getFullYear();
+    calendarMonth = now.getMonth() + 1;
+  }
+
+  renderCalendarPopover();
+  const rect = input.getBoundingClientRect();
+  const top = Math.min(window.innerHeight - 230, rect.bottom + 4);
+  const left = Math.max(8, Math.min(window.innerWidth - 240, rect.left));
+  calendarPopoverEl.style.top = `${Math.max(8, top)}px`;
+  calendarPopoverEl.style.left = `${left}px`;
+  calendarPopoverEl.hidden = false;
+}
+
+function renderCalendarPopover(): void {
+  if (!calendarTarget || !calMonthLabelEl || !calGridEl) return;
+  const monthNames = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+  ];
+  calMonthLabelEl.textContent = `${monthNames[calendarMonth - 1]} ${calendarYear}`;
+
+  const input = getTargetDateInput(calendarTarget);
+  const selectedNorm = input ? normalizeDmyOnBlur(input.value) : null;
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+
+  calGridEl.replaceChildren();
+  const cells = monthCalendarCells(calendarYear, calendarMonth);
+  for (const day of cells) {
+    if (day === null) {
+      calGridEl.appendChild(createEl("div", "cal-day-empty"));
+      continue;
+    }
+    const cellDate = new Date(calendarYear, calendarMonth - 1, day);
+    const dmy = formatLocalDmy(cellDate);
+    const isPast = cellDate.getTime() < todayStart;
+    const isToday = cellDate.getTime() === todayStart;
+    const isSelected = selectedNorm === dmy;
+
+    const btn = createEl(
+      "button",
+      `cal-day${isToday ? " is-today" : ""}${isSelected ? " is-selected" : ""}`,
+      String(day)
+    );
+    btn.type = "button";
+    btn.disabled = isPast;
+    btn.addEventListener("click", () => {
+      if (input) {
+        input.value = dmy;
+      }
+      closeCalendarPopover();
+    });
+    calGridEl.appendChild(btn);
+  }
+}
+
 function renderAll(): void {
   const nowMs = Date.now();
   renderConnectionHeader(currentState, nowMs);
@@ -697,7 +1029,9 @@ function renderTickingCountdowns(): void {
   let hitZero = false;
 
   const tickEls: HTMLElement[] = [];
-  if (primaryCountdownEl) tickEls.push(primaryCountdownEl);
+  if (primaryCountdownEl && primaryCountdownEl.dataset.isOngoing !== "1") {
+    tickEls.push(primaryCountdownEl);
+  }
   document.querySelectorAll<HTMLElement>(".js-tick").forEach((el) => tickEls.push(el));
 
   for (const el of tickEls) {
@@ -741,7 +1075,10 @@ async function fetchState(refresh = true): Promise<void> {
 function refreshActiveTabDomain(): void {
   try {
     api.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const url = tabs?.[0]?.url;
+      const tab = tabs?.[0];
+      const url = tab?.url;
+      activeTabId = tab?.id ?? null;
+      activeYtChannel = null;
       if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
         activeTabDomain = null;
         activeTabUrl = null;
@@ -750,6 +1087,39 @@ function refreshActiveTabDomain(): void {
           const parsed = new URL(url);
           activeTabDomain = normalizeDomain(parsed.hostname);
           activeTabUrl = url;
+          if (activeTabDomain?.endsWith("youtube.com") && activeTabId !== null) {
+            try {
+              const maybe = api.tabs.sendMessage(
+                activeTabId,
+                { type: "deadbolt_query_yt_channel" },
+                (resp: unknown) => {
+                  const r = resp as { channelId?: string | null; handle?: string | null } | undefined;
+                  if (r && (r.channelId || r.handle)) {
+                    activeYtChannel = {
+                      channelId: r.channelId ?? null,
+                      handle: r.handle ?? null,
+                    };
+                    renderCurrentSiteCard(currentState);
+                  }
+                }
+              ) as unknown as Promise<{ channelId?: string | null; handle?: string | null }> | undefined;
+              if (maybe && typeof maybe.then === "function") {
+                maybe
+                  .then((r) => {
+                    if (r && (r.channelId || r.handle)) {
+                      activeYtChannel = {
+                        channelId: r.channelId ?? null,
+                        handle: r.handle ?? null,
+                      };
+                      renderCurrentSiteCard(currentState);
+                    }
+                  })
+                  .catch(() => {});
+              }
+            } catch {
+              // Tab may not have content script ready
+            }
+          }
         } catch {
           activeTabDomain = null;
           activeTabUrl = null;
@@ -793,14 +1163,28 @@ async function runPopupCommand(
   }
 }
 
+function parseDomainsField(): string[] {
+  const raw = qlDomainsInputEl?.value ?? "";
+  const out: string[] = [];
+  for (const token of raw.split(/[\s,]+/)) {
+    const norm = normalizeDomain(token);
+    if (norm && !out.includes(norm)) out.push(norm);
+  }
+  return out;
+}
+
 async function handleStartBlock(profile: BlockProfileSummary): Promise<void> {
   let durationSecs: number | undefined;
-  if (profile.lock_type !== "allowance") {
+  if (
+    profile.lock_type !== "allowance" &&
+    profile.lock_type !== "until_date" &&
+    !profile.is_ongoing_schedule
+  ) {
     const pref = profileDurationPrefs.get(profile.id);
     if (pref && pref.mode === "custom") {
       const mins = parseOverrideMinutes(pref.customMins);
       if (mins === null) {
-        setFeedback("Enter custom duration between 1 and 10080 minutes.", "error");
+        setFeedback("Enter custom duration between 1 and 43200 minutes.", "error");
         return;
       }
       durationSecs = mins * 60;
@@ -837,12 +1221,16 @@ async function handleExtendBlock(blockId: string, addSeconds: number): Promise<v
 }
 
 async function handleQuickLock(minutes: number): Promise<void> {
+  const domains = parseDomainsField();
   await runPopupCommand(
     {
       type: "popup_start_quick_lock",
       duration_secs: minutes * 60,
+      domains,
       block_shorts: qlShortsEl?.checked ?? true,
       block_home_feed: qlHomeEl?.checked ?? true,
+      block_search: qlSearchEl?.checked ?? false,
+      block_live: qlLiveEl?.checked ?? false,
       block_pip: qlPipEl?.checked ?? false,
     },
     `Arming ${minutes}m Quick Lock…`,
@@ -853,10 +1241,64 @@ async function handleQuickLock(minutes: number): Promise<void> {
   );
 }
 
+async function handleQuickLockUntil(): Promise<void> {
+  const dateStr = qlUntilDateEl?.value ?? "";
+  const timeStr = qlUntilTimeEl?.value ?? "23:59";
+  const untilUtc = parseDmyHmToUtcIso(dateStr, timeStr);
+  if (!untilUtc) {
+    setFeedback("Enter a valid future dd/mm/yyyy date and HH:MM time.", "error");
+    qlUntilDateEl?.focus();
+    return;
+  }
+  const norm = normalizeDmyOnBlur(dateStr);
+  if (qlUntilDateEl && norm) qlUntilDateEl.value = norm;
+
+  const domains = parseDomainsField();
+  await runPopupCommand(
+    {
+      type: "popup_start_quick_lock",
+      duration_secs: 0,
+      until_utc: untilUtc,
+      domains,
+      block_shorts: qlShortsEl?.checked ?? true,
+      block_home_feed: qlHomeEl?.checked ?? true,
+      block_search: qlSearchEl?.checked ?? false,
+      block_live: qlLiveEl?.checked ?? false,
+      block_pip: qlPipEl?.checked ?? false,
+    },
+    `Arming Quick Lock until ${norm ?? dateStr} ${timeStr}…`,
+    `Quick Lock armed until ${norm ?? dateStr} ${timeStr}.`
+  );
+}
+
 async function handleBlockCurrentSite(): Promise<void> {
   if (!activeTabDomain) return;
   const qlRunning = currentState.profiles.some((p) => p.id === "quick-lock" && p.locked);
-  const mins = parseOverrideMinutes(blockSiteDurationEl?.value ?? "30") ?? 30;
+  const val = blockSiteDurationEl?.value ?? "30";
+
+  if (!qlRunning && val === "until") {
+    const dateStr = siteUntilDateEl?.value ?? "";
+    const timeStr = siteUntilTimeEl?.value ?? "23:59";
+    const untilUtc = parseDmyHmToUtcIso(dateStr, timeStr);
+    if (!untilUtc) {
+      setFeedback("Enter a valid future dd/mm/yyyy date and HH:MM time.", "error");
+      siteUntilDateEl?.focus();
+      return;
+    }
+    await runPopupCommand(
+      {
+        type: "popup_block_site",
+        domain: activeTabDomain,
+        duration_secs: 0,
+        until_utc: untilUtc,
+      },
+      `Blocking ${activeTabDomain} until ${dateStr}…`,
+      `Blocked ${activeTabDomain}.`
+    );
+    return;
+  }
+
+  const mins = parseOverrideMinutes(val) ?? 30;
   await runPopupCommand(
     {
       type: "popup_block_site",
@@ -866,6 +1308,158 @@ async function handleBlockCurrentSite(): Promise<void> {
     `Blocking ${activeTabDomain}…`,
     `Blocked ${activeTabDomain}.`
   );
+}
+
+async function handleBlockCurrentYtChannel(): Promise<void> {
+  if (!activeYtChannel || (!activeYtChannel.channelId && !activeYtChannel.handle)) return;
+  const qlRunning = currentState.profiles.some((p) => p.id === "quick-lock" && p.locked);
+  const mins = parseOverrideMinutes(blockSiteDurationEl?.value ?? "30") ?? 30;
+  await runPopupCommand(
+    {
+      type: "popup_block_youtube_channel",
+      channel_id: activeYtChannel.channelId ?? undefined,
+      handle: activeYtChannel.handle ?? undefined,
+      duration_secs: qlRunning ? 0 : mins * 60,
+    },
+    `Blocking channel ${activeYtChannel.handle ?? activeYtChannel.channelId}…`,
+    `Blocked channel.`
+  );
+}
+
+function wireDateInput(input: HTMLInputElement | null, target: CalendarTarget): void {
+  if (!input) return;
+  let prevVal = input.value;
+  input.addEventListener("focus", () => openCalendarFor(target));
+  input.addEventListener("click", () => openCalendarFor(target));
+  input.addEventListener("input", () => {
+    closeCalendarPopover();
+    const formatted = formatDmyLive(prevVal, input.value);
+    if (formatted !== input.value) {
+      input.value = formatted;
+    }
+    prevVal = input.value;
+  });
+  input.addEventListener("blur", () => {
+    const norm = normalizeDmyOnBlur(input.value);
+    if (norm) {
+      input.value = norm;
+      prevVal = norm;
+    }
+  });
+}
+
+wireDateInput(qlUntilDateEl, "ql");
+wireDateInput(siteUntilDateEl, "site");
+
+document.addEventListener("mousedown", (ev) => {
+  if (!calendarTarget || !calendarPopoverEl || calendarPopoverEl.hidden) return;
+  const t = ev.target as Node | null;
+  if (!t) return;
+  if (
+    calendarPopoverEl.contains(t) ||
+    t === qlUntilDateEl ||
+    t === siteUntilDateEl
+  ) {
+    return;
+  }
+  closeCalendarPopover();
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && calendarTarget) {
+    closeCalendarPopover();
+  }
+});
+
+if (calPrevMonthBtn) {
+  calPrevMonthBtn.addEventListener("click", () => {
+    if (calendarMonth === 1) {
+      calendarMonth = 12;
+      calendarYear -= 1;
+    } else {
+      calendarMonth -= 1;
+    }
+    renderCalendarPopover();
+  });
+}
+
+if (calNextMonthBtn) {
+  calNextMonthBtn.addEventListener("click", () => {
+    if (calendarMonth === 12) {
+      calendarMonth = 1;
+      calendarYear += 1;
+    } else {
+      calendarMonth += 1;
+    }
+    renderCalendarPopover();
+  });
+}
+
+if (qlModeDurationBtn) {
+  qlModeDurationBtn.addEventListener("click", () => {
+    quickLockMode = "duration";
+    closeCalendarPopover();
+    renderQuickLockControls(currentState);
+  });
+}
+
+if (qlModeUntilBtn) {
+  qlModeUntilBtn.addEventListener("click", () => {
+    quickLockMode = "until";
+    initDefaultUntilInputs();
+    renderQuickLockControls(currentState);
+  });
+}
+
+for (const chip of untilPresetChips) {
+  chip.addEventListener("click", () => {
+    const preset = chip.dataset.untilPreset;
+    const now = new Date();
+    let target = new Date(now);
+    let hhmm = "23:59";
+    if (preset === "tonight") {
+      hhmm = "23:59";
+    } else if (preset === "tomorrow9") {
+      target.setDate(target.getDate() + 1);
+      hhmm = "09:00";
+    } else if (preset === "3d") {
+      target.setDate(target.getDate() + 3);
+      hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+    } else if (preset === "7d") {
+      target.setDate(target.getDate() + 7);
+      hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+    }
+    if (qlUntilDateEl) qlUntilDateEl.value = formatLocalDmy(target);
+    if (qlUntilTimeEl) qlUntilTimeEl.value = hhmm;
+    closeCalendarPopover();
+  });
+}
+
+if (qlUntilSubmitBtn) {
+  qlUntilSubmitBtn.addEventListener("click", () => {
+    void handleQuickLockUntil();
+  });
+}
+
+if (blockSiteDurationEl) {
+  blockSiteDurationEl.addEventListener("change", () => {
+    initDefaultUntilInputs();
+    renderCurrentSiteCard(currentState);
+  });
+}
+
+if (syncRefreshBtn) {
+  syncRefreshBtn.addEventListener("click", () => {
+    setFeedback("Refreshing sync…", "info");
+    void fetchState(true);
+  });
+}
+
+if (profilesSearchInputEl) {
+  profilesSearchInputEl.addEventListener("input", () => {
+    profileSearchQuery = profilesSearchInputEl.value;
+    renderProfiles(currentState, Date.now());
+  });
 }
 
 for (const btn of presetButtons) {
@@ -882,7 +1476,7 @@ if (customFormEl && customInputEl) {
     ev.preventDefault();
     const mins = parseQuickLockMinutes(customInputEl.value);
     if (mins === null) {
-      setFeedback("Enter a whole number of minutes between 1 and 1440.", "error");
+      setFeedback("Enter a whole number of minutes between 1 and 43200.", "error");
       customInputEl.focus();
       return;
     }
@@ -910,7 +1504,7 @@ if (heroExtendCustomBtn && heroExtendMinsInput) {
     if (!id) return;
     const mins = parseOverrideMinutes(heroExtendMinsInput.value);
     if (mins === null) {
-      setFeedback("Enter extend minutes between 1 and 10080.", "error");
+      setFeedback("Enter extend minutes between 1 and 43200.", "error");
       heroExtendMinsInput.focus();
       return;
     }
@@ -921,6 +1515,12 @@ if (heroExtendCustomBtn && heroExtendMinsInput) {
 if (blockCurrentSiteBtn) {
   blockCurrentSiteBtn.addEventListener("click", () => {
     void handleBlockCurrentSite();
+  });
+}
+
+if (blockYtChannelBtn) {
+  blockYtChannelBtn.addEventListener("click", () => {
+    void handleBlockCurrentYtChannel();
   });
 }
 
@@ -976,6 +1576,7 @@ storageGet([
   }
 });
 
+initDefaultUntilInputs();
 refreshActiveTabDomain();
 void fetchState(true);
 window.setInterval(renderTickingCountdowns, 1000);

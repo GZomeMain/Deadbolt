@@ -36,7 +36,7 @@ export function isRuleLocked(rule: EffectiveRule | null | undefined): boolean {
   return (rule.remaining_monotonic_secs ?? 0) > 0;
 }
 
-export type BlockProfileLockType = "timer" | "schedule" | "allowance" | "routine";
+export type BlockProfileLockType = "timer" | "until_date" | "schedule" | "allowance" | "routine";
 export type RoutinePhase = "work" | "break";
 export type UnlockKind = "unbreakable" | "random_text" | "passcode" | "cooldown";
 
@@ -48,6 +48,8 @@ export interface BlockProfileSummary {
   locked: boolean;
   actively_blocking: boolean;
   remaining_secs: number;
+  lock_end_utc?: string | null;
+  is_ongoing_schedule?: boolean;
   unlock_kind?: UnlockKind;
   target_summary?: string;
   can_extend?: boolean;
@@ -64,6 +66,7 @@ export type NmCommandAction =
   | "request_sync"
   | "extend_block"
   | "block_site"
+  | "block_youtube_channel"
   | "open_ui";
 
 export type HbServerMessage =
@@ -116,11 +119,15 @@ export type HbClientMessage =
   | {
       type: "start_quick_lock";
       duration_secs: number;
+      until_utc?: string;
       name?: string;
       domains?: string[];
       block_shorts?: boolean;
       block_home_feed?: boolean;
+      block_search?: boolean;
+      block_live?: boolean;
       block_pip?: boolean;
+      yt_channels?: string[];
       request_id?: string;
     }
   | {
@@ -137,6 +144,15 @@ export type HbClientMessage =
       type: "block_site";
       domain: string;
       duration_secs?: number;
+      until_utc?: string;
+      request_id?: string;
+    }
+  | {
+      type: "block_youtube_channel";
+      channel_id?: string;
+      handle?: string;
+      duration_secs: number;
+      until_utc?: string;
       request_id?: string;
     }
   | {

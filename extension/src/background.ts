@@ -514,6 +514,7 @@ api.runtime.onMessage.addListener((raw: unknown, _sender, sendResponse) => {
     req.type === "popup_start_quick_lock" ||
     req.type === "popup_extend_block" ||
     req.type === "popup_block_site" ||
+    req.type === "popup_block_youtube_channel" ||
     req.type === "popup_open_ui"
   ) {
     nextRequestSeq += 1;

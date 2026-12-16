@@ -268,6 +268,19 @@ document.addEventListener("visibilitychange", () => {
   evaluateCurrentPage();
 });
 
+api.runtime?.onMessage?.addListener((raw: unknown, _sender, sendResponse) => {
+  if (!raw || typeof raw !== "object") return false;
+  const msg = raw as { type?: string };
+  if (msg.type === "deadbolt_query_yt_channel") {
+    sendResponse({
+      channelId: currentChannelId,
+      handle: currentHandle,
+    });
+    return false;
+  }
+  return false;
+});
+
 // Pre-hide immediately and inject yt-main.js (with retry for MV2) before loading rules
 ensurePrehideStyle();
 injectMainWorldScriptIfNeeded();

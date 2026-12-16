@@ -8,7 +8,10 @@ import vm from "node:vm";
 import { buildNmhClientCommand } from "../src/shared/popup-protocol.ts";
 import {
   formatCountdown,
+  formatDmyLive,
   isSyncStale,
+  normalizeDmyOnBlur,
+  parseDmyHmToUtcIso,
   parseQuickLockMinutes,
   tickRemainingSecs,
 } from "../src/shared/popup-utils.ts";
@@ -45,9 +48,21 @@ test("popup-utils formatting, countdown ticking, and quick-lock input validation
   assert.equal(formatCountdown(0), "00:00:00");
   assert.equal(formatCountdown(65), "00:01:05");
   assert.equal(formatCountdown(3661), "01:01:01");
-  assert.equal(formatCountdown(360000), "100:00:00");
+  assert.equal(formatCountdown(90061), "1d 01:01:01");
+  assert.equal(formatCountdown(360000), "4d 04:00:00");
   assert.equal(formatCountdown(-5), "00:00:00");
   assert.equal(formatCountdown(Number.NaN), "00:00:00");
+
+  assert.equal(formatDmyLive("", "3"), "3");
+  assert.equal(formatDmyLive("3", "3/"), "03/");
+  assert.equal(formatDmyLive("03/4", "03/4/"), "03/04/");
+  assert.equal(formatDmyLive("03/04", "03042027"), "03/04/2027");
+  assert.equal(formatDmyLive("03/", "03"), "03");
+  assert.equal(normalizeDmyOnBlur("3/4/27"), "03/04/2027");
+  assert.equal(normalizeDmyOnBlur("31/02/2027"), null);
+  assert.equal(parseDmyHmToUtcIso("31/02/2027", "09:00", new Date("2026-12-16T12:00:00Z")), null);
+  assert.equal(parseDmyHmToUtcIso("16/12/2026", "09:00", new Date("2026-12-16T12:00:00Z")), null);
+  assert.ok(parseDmyHmToUtcIso("25/12/2026", "09:00", new Date("2026-12-16T12:00:00Z")));
 
   assert.equal(tickRemainingSecs(120, 1000, 1000, true), 120);
   assert.equal(tickRemainingSecs(120, 1000, 16500, true), 105);
@@ -55,11 +70,11 @@ test("popup-utils formatting, countdown ticking, and quick-lock input validation
   assert.equal(tickRemainingSecs(600, 1000, 25000, false), 600);
 
   assert.equal(parseQuickLockMinutes("15"), 15);
-  assert.equal(parseQuickLockMinutes(" 1440 "), 1440);
+  assert.equal(parseQuickLockMinutes(" 43200 "), 43200);
   assert.equal(parseQuickLockMinutes("0"), null);
   assert.equal(parseQuickLockMinutes("-10"), null);
   assert.equal(parseQuickLockMinutes("15.5"), null);
-  assert.equal(parseQuickLockMinutes("1441"), null);
+  assert.equal(parseQuickLockMinutes("43201"), null);
   assert.equal(parseQuickLockMinutes("abc"), null);
 
   assert.equal(isSyncStale(null, 50000), true);
@@ -147,8 +162,69 @@ test("buildNmhClientCommand maps start/quick-lock and enforces security invarian
     null
   );
   assert.equal(
-    buildNmhClientCommand({ type: "popup_start_quick_lock", duration_secs: 90000 }, "r"),
+    buildNmhClientCommand({ type: "popup_start_quick_lock", duration_secs: 2_600_000 }, "r"),
     null
+  );
+
+  assert.deepEqual(
+    buildNmhClientCommand(
+      {
+        type: "popup_start_quick_lock",
+        duration_secs: 0,
+        until_utc: "2026-12-25T09:00:00.000Z",
+        domains: ["reddit.com"],
+        block_search: true,
+        block_live: true,
+      },
+      "req-until"
+    ),
+    {
+      type: "start_quick_lock",
+      duration_secs: 0,
+      until_utc: "2026-12-25T09:00:00.000Z",
+      domains: ["reddit.com"],
+      block_search: true,
+      block_live: true,
+      request_id: "req-until",
+    }
+  );
+
+  assert.deepEqual(
+    buildNmhClientCommand(
+      {
+        type: "popup_block_site",
+        domain: "x.com",
+        duration_secs: 0,
+        until_utc: "2026-12-25T09:00:00.000Z",
+      },
+      "req-site-until"
+    ),
+    {
+      type: "block_site",
+      domain: "x.com",
+      duration_secs: 0,
+      until_utc: "2026-12-25T09:00:00.000Z",
+      request_id: "req-site-until",
+    }
+  );
+
+  assert.deepEqual(
+    buildNmhClientCommand(
+      {
+        type: "popup_block_youtube_channel",
+        channel_id: "UC1234567890123456789012",
+        handle: "@Example",
+        duration_secs: 1800,
+      },
+      "req-yt-ch"
+    ),
+    {
+      type: "block_youtube_channel",
+      channel_id: "UC1234567890123456789012",
+      handle: "@example",
+      duration_secs: 1800,
+      request_id: "req-yt-ch",
+    }
   );
 
   // Security invariant: never allow unlock/disable/pause/delete/weakening commands

@@ -25,7 +25,10 @@
     <p id="reason">This YouTube channel or page is blocked by your active Deadbolt lock.</p>
 
     <div class="countdown-box">
-      <span class="countdown-label">TIME REMAINING</span>
+      <div class="countdown-col">
+        <span class="countdown-label">TIME REMAINING</span>
+        <span id="until-target" class="until-target" hidden></span>
+      </div>
       <span id="lock-countdown" class="countdown-value">--:--:--</span>
     </div>
 
@@ -34,7 +37,10 @@
     </div>
 
     <div class="actions">
-      <button id="go-back-btn" type="button" class="btn">Go Back</button>
+      <div class="actions-btns">
+        <button id="go-back-btn" type="button" class="btn">Go Back</button>
+        <button id="open-app-btn" type="button" class="btn btn-ghost">Open Deadbolt App</button>
+      </div>
       <span class="restore-note">This page restores automatically when the lock ends.</span>
     </div>
   </main>

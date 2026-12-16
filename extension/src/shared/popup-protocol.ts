@@ -1,5 +1,7 @@
 import {
+  isValidChannelId,
   normalizeDomain,
+  normalizeHandle,
   type BlockProfileSummary,
   type EffectiveRule,
   type HbClientMessage,
@@ -32,10 +34,14 @@ export type PopupRequest =
   | {
       type: "popup_start_quick_lock";
       duration_secs: number;
+      until_utc?: string;
       domains?: string[];
       block_shorts?: boolean;
       block_home_feed?: boolean;
+      block_search?: boolean;
+      block_live?: boolean;
       block_pip?: boolean;
+      yt_channels?: string[];
     }
   | {
       type: "popup_extend_block";
@@ -46,6 +52,14 @@ export type PopupRequest =
       type: "popup_block_site";
       domain: string;
       duration_secs?: number;
+      until_utc?: string;
+    }
+  | {
+      type: "popup_block_youtube_channel";
+      channel_id?: string;
+      handle?: string;
+      duration_secs?: number;
+      until_utc?: string;
     }
   | {
       type: "popup_open_ui";
@@ -62,8 +76,17 @@ export interface PopupBroadcastMessage {
   state: PopupStateSnapshot;
 }
 
-export const MAX_QUICK_LOCK_SECS = 86_400; // 24 hours
-export const MAX_OVERRIDE_SECS = 604_800; // 7 days
+export const MAX_QUICK_LOCK_SECS = 2_592_000; // 30 days
+export const MAX_OVERRIDE_SECS = 2_592_000; // 30 days
+
+function parseValidIsoUtc(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
 
 /**
  * Strictly validates popup requests and maps ONLY lock-arming/extending commands
@@ -100,19 +123,27 @@ export function buildNmhClientCommand(
   }
 
   if (req.type === "popup_start_quick_lock") {
+    const untilUtc = req.until_utc !== undefined ? parseValidIsoUtc(req.until_utc) : null;
+    if (req.until_utc !== undefined && !untilUtc) {
+      return null;
+    }
+    const dur = typeof req.duration_secs === "number" ? req.duration_secs : 0;
     if (
-      typeof req.duration_secs !== "number" ||
-      !Number.isFinite(req.duration_secs) ||
-      req.duration_secs < 1 ||
-      req.duration_secs > MAX_QUICK_LOCK_SECS
+      !Number.isFinite(dur) ||
+      dur < 0 ||
+      dur > MAX_QUICK_LOCK_SECS ||
+      (!untilUtc && dur < 1)
     ) {
       return null;
     }
     const msg: HbClientMessage = {
       type: "start_quick_lock",
-      duration_secs: Math.floor(req.duration_secs),
+      duration_secs: Math.floor(dur),
       request_id: requestId,
     };
+    if (untilUtc) {
+      msg.until_utc = untilUtc;
+    }
     if (Array.isArray(req.domains)) {
       const cleanDomains: string[] = [];
       for (const rawDomain of req.domains) {
@@ -132,8 +163,30 @@ export function buildNmhClientCommand(
     if (typeof req.block_home_feed === "boolean") {
       msg.block_home_feed = req.block_home_feed;
     }
+    if (typeof req.block_search === "boolean") {
+      msg.block_search = req.block_search;
+    }
+    if (typeof req.block_live === "boolean") {
+      msg.block_live = req.block_live;
+    }
     if (typeof req.block_pip === "boolean") {
       msg.block_pip = req.block_pip;
+    }
+    if (Array.isArray(req.yt_channels)) {
+      const cleanYt: string[] = [];
+      for (const ch of req.yt_channels) {
+        if (typeof ch !== "string") continue;
+        const trimmed = ch.trim();
+        if (isValidChannelId(trimmed)) {
+          if (!cleanYt.includes(trimmed)) cleanYt.push(trimmed);
+        } else {
+          const normH = normalizeHandle(trimmed);
+          if (normH && !cleanYt.includes(normH)) cleanYt.push(normH);
+        }
+      }
+      if (cleanYt.length > 0) {
+        msg.yt_channels = cleanYt;
+      }
     }
     return msg;
   }
@@ -161,7 +214,11 @@ export function buildNmhClientCommand(
     if (typeof req.domain !== "string") return null;
     const norm = normalizeDomain(req.domain);
     if (!norm) return null;
-    let durationSecs = 1800;
+    const untilUtc = req.until_utc !== undefined ? parseValidIsoUtc(req.until_utc) : null;
+    if (req.until_utc !== undefined && !untilUtc) {
+      return null;
+    }
+    let durationSecs = untilUtc ? 0 : 1800;
     if (typeof req.duration_secs === "number") {
       if (
         !Number.isFinite(req.duration_secs) ||
@@ -172,12 +229,52 @@ export function buildNmhClientCommand(
       }
       durationSecs = Math.floor(req.duration_secs);
     }
-    return {
+    const msg: HbClientMessage = {
       type: "block_site",
       domain: norm,
       duration_secs: durationSecs,
       request_id: requestId,
     };
+    if (untilUtc) {
+      msg.until_utc = untilUtc;
+    }
+    return msg;
+  }
+
+  if (req.type === "popup_block_youtube_channel") {
+    const channelId =
+      typeof req.channel_id === "string" && isValidChannelId(req.channel_id.trim())
+        ? req.channel_id.trim()
+        : undefined;
+    const handle =
+      typeof req.handle === "string" ? normalizeHandle(req.handle) ?? undefined : undefined;
+    if (!channelId && !handle) {
+      return null;
+    }
+    const untilUtc = req.until_utc !== undefined ? parseValidIsoUtc(req.until_utc) : null;
+    if (req.until_utc !== undefined && !untilUtc) {
+      return null;
+    }
+    let durationSecs = untilUtc ? 0 : 1800;
+    if (typeof req.duration_secs === "number") {
+      if (
+        !Number.isFinite(req.duration_secs) ||
+        req.duration_secs < 0 ||
+        req.duration_secs > MAX_QUICK_LOCK_SECS
+      ) {
+        return null;
+      }
+      durationSecs = Math.floor(req.duration_secs);
+    }
+    const msg: HbClientMessage = {
+      type: "block_youtube_channel",
+      duration_secs: durationSecs,
+      request_id: requestId,
+    };
+    if (channelId) msg.channel_id = channelId;
+    if (handle) msg.handle = handle;
+    if (untilUtc) msg.until_utc = untilUtc;
+    return msg;
   }
 
   if (req.type === "popup_open_ui") {
