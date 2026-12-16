@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,20 +13,22 @@ use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _, TitleBar};
 use gpui_kit::{
     div, prelude::FluentBuilder as _, pulsating_between, px, svg, Animation, AnimationExt as _,
-    App, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, WindowControlArea, WindowVisibility,
+    App, AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window, WindowControlArea, WindowVisibility,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shared::protocol::{ActivityLogEntry, ServiceStatus};
 use shared::schema::{BlockProfile, BrowserEngine, LockType, UnlockMethod};
 
 use crate::core::actions::{
-    all_supported_browsers, build_quick_lock_profile, default_yt_rule, detect_lock_transitions,
-    format_hms, sync_editor_selection, BlockEditorState, NavView, QuickLockConfig,
-    UnlockModalState,
+    all_supported_browsers, build_quick_lock_profile, cooldown_display_parts, cooldown_to_secs,
+    default_yt_rule, detect_lock_transitions, format_duration_human, sync_editor_selection,
+    BlockEditorState, CooldownUnit, NavView, QuickLockConfig, UnlockModalState, MAX_COOLDOWN_SECS,
+    MIN_COOLDOWN_SECS,
 };
+use crate::core::date_input::default_until_local_dmy_hm;
 use crate::core::activity::{
     friendly_app_name, friendly_reason, group_activity_burst_indices, run_local_dry_run,
     ActivityFilter, DryRunRow, OwnedActivityBurstGroup,
@@ -44,6 +48,10 @@ use crate::core::updater::{self, InstallResult, ReleaseInfo, UpdateCheckResult};
 use crate::core::youtube_resolve::ResolvedChannel;
 use crate::core::WakeupFn;
 use crate::theme;
+use crate::ui::date_picker::{
+    eval_until_preview, make_bounds_cells, CalendarPopoverState, DatePickerTarget,
+};
+use crate::ui::schedule_modal::{make_grid_bounds_cell, ScheduleModalState};
 
 const NAV_TAB_WIDTH: f32 = 92.0;
 const NAV_TAB_GAP: f32 = 4.0;
@@ -103,9 +111,11 @@ pub struct DeadboltRoot {
     // Home UI Entity States
     pub profile_search_input: Entity<InputState>,
     pub quick_mins_input: Entity<InputState>,
+    pub ql_until_date_input: Entity<InputState>,
+    pub ql_until_time_input: Entity<InputState>,
     pub quick_sites_input: Entity<InputState>,
     pub quick_random_slider: Entity<SliderState>,
-    pub quick_cooldown_slider: Entity<SliderState>,
+    pub ql_cooldown_val_input: Entity<InputState>,
     pub active_extend_inputs: HashMap<String, Entity<InputState>>,
 
     // Blocks Editor Entity States
@@ -118,18 +128,20 @@ pub struct DeadboltRoot {
     pub yt_input: Entity<InputState>,
     pub ed_timer_hours_input: Entity<InputState>,
     pub ed_timer_mins_input: Entity<InputState>,
-    pub ed_sched_days_input: Entity<InputState>,
-    pub ed_sched_hours_input: Entity<InputState>,
-    pub ed_win_start_input: Entity<InputState>,
-    pub ed_win_end_input: Entity<InputState>,
+    pub ed_until_date_input: Entity<InputState>,
+    pub ed_until_time_input: Entity<InputState>,
     pub ed_allowance_mins_input: Entity<InputState>,
     pub ed_routine_work_input: Entity<InputState>,
     pub ed_routine_break_input: Entity<InputState>,
     pub ed_routine_cycles_input: Entity<InputState>,
     pub ed_passcode_input: Entity<InputState>,
     pub ed_passcode_confirm_input: Entity<InputState>,
-    pub ed_cooldown_secs_input: Entity<InputState>,
+    pub ed_cooldown_val_input: Entity<InputState>,
     pub ed_random_chars_slider: Entity<SliderState>,
+
+    // Weekly Schedule Modal Inputs
+    pub sched_edit_start_input: Entity<InputState>,
+    pub sched_edit_end_input: Entity<InputState>,
 
     // Unlock Modal Entity States
     pub unlock_random_input: Entity<InputState>,
@@ -139,6 +151,9 @@ pub struct DeadboltRoot {
     // Quick Lock state
     pub quick_name: String,
     pub quick_mins: u64,
+    pub quick_until_mode: bool,
+    pub quick_until_date_str: String,
+    pub quick_until_time_str: String,
     pub quick_block_shorts: bool,
     pub quick_block_home: bool,
     pub quick_block_taskmgr: bool,
@@ -147,8 +162,14 @@ pub struct DeadboltRoot {
     pub quick_unlock_kind: usize,
     pub quick_random_chars: usize,
     pub quick_cooldown_secs: u64,
+    pub quick_cooldown_unit: CooldownUnit,
 
-    // Unlock modal state (full modal in Phase 3)
+    // Popover & Modals
+    pub calendar_popover: Option<CalendarPopoverState>,
+    pub date_picker_bounds: [Rc<Cell<Option<Bounds<Pixels>>>>; 2],
+    pub suppress_date_change: bool,
+    pub schedule_modal: Option<ScheduleModalState>,
+    pub schedule_grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub unlock_modal: Option<UnlockModalState>,
 
     // Tray & single-instance
@@ -247,12 +268,35 @@ impl DeadboltRoot {
         let cached_uninstalled_browsers = all_supported_browsers();
 
         // Create GPUI Entity states for Home inputs & sliders
+        let (default_dmy, default_hm) = default_until_local_dmy_hm(Utc::now());
+        let quick_until_date_str = if ql.until_date_str.trim().is_empty() {
+            default_dmy.clone()
+        } else {
+            ql.until_date_str.clone()
+        };
+        let quick_until_time_str = if ql.until_time_str.trim().is_empty() {
+            default_hm.clone()
+        } else {
+            ql.until_time_str.clone()
+        };
+        let (ql_cd_val, ql_cd_unit) = cooldown_display_parts(ql.cooldown_secs, ql.cooldown_unit);
+
         let profile_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search blocks..."));
         let quick_mins_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("min")
                 .default_value(ql.mins.to_string())
+        });
+        let ql_until_date_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("dd/mm/yyyy")
+                .default_value(quick_until_date_str.clone())
+        });
+        let ql_until_time_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("HH:MM")
+                .default_value(quick_until_time_str.clone())
         });
         let quick_sites_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -266,13 +310,8 @@ impl DeadboltRoot {
                 .step(1.0)
                 .default_value(ql.random_chars as f32)
         });
-        let quick_cooldown_slider = cx.new(|_| {
-            SliderState::new()
-                .min(15.0)
-                .max(900.0)
-                .step(5.0)
-                .default_value(ql.cooldown_secs as f32)
-        });
+        let ql_cooldown_val_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(ql_cd_val.to_string()));
 
         // Create GPUI Entity states for Blocks Editor & Unlock Modal
         let editor_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Block name"));
@@ -288,12 +327,16 @@ impl DeadboltRoot {
             cx.new(|cx| InputState::new(window, cx).placeholder("@handle, URL, or UC..."));
         let ed_timer_hours_input = cx.new(|cx| InputState::new(window, cx).default_value("1"));
         let ed_timer_mins_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
-        let ed_sched_days_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
-        let ed_sched_hours_input = cx.new(|cx| InputState::new(window, cx).default_value("2"));
-        let ed_win_start_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM").default_value("09:00"));
-        let ed_win_end_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM").default_value("17:00"));
+        let ed_until_date_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("dd/mm/yyyy")
+                .default_value(default_dmy)
+        });
+        let ed_until_time_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("HH:MM")
+                .default_value(default_hm)
+        });
         let ed_allowance_mins_input = cx.new(|cx| InputState::new(window, cx).default_value("30"));
         let ed_routine_work_input = cx.new(|cx| InputState::new(window, cx).default_value("50"));
         let ed_routine_break_input = cx.new(|cx| InputState::new(window, cx).default_value("10"));
@@ -308,7 +351,7 @@ impl DeadboltRoot {
                 .placeholder("Confirm passcode")
                 .masked(true)
         });
-        let ed_cooldown_secs_input = cx.new(|cx| InputState::new(window, cx).default_value("300"));
+        let ed_cooldown_val_input = cx.new(|cx| InputState::new(window, cx).default_value("5"));
         let ed_random_chars_slider = cx.new(|_| {
             SliderState::new()
                 .min(20.0)
@@ -316,6 +359,10 @@ impl DeadboltRoot {
                 .step(1.0)
                 .default_value(30.0)
         });
+        let sched_edit_start_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("09:00"));
+        let sched_edit_end_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("17:00"));
 
         let unlock_random_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type each character manually...")
@@ -395,18 +442,75 @@ impl DeadboltRoot {
                 _ => {}
             },
         ));
-        subscriptions.push(cx.subscribe(
-            &quick_cooldown_slider,
-            |root, _, ev: &SliderEvent, cx| match ev {
-                SliderEvent::Change(SliderValue::Single(v))
-                | SliderEvent::Release(SliderValue::Single(v)) => {
-                    root.quick_cooldown_secs = (*v as u64).clamp(15, 900);
-                    if matches!(ev, SliderEvent::Release(_)) {
-                        root.save_quick_lock_prefs();
+        subscriptions.push(cx.subscribe_in(
+            &ql_until_date_input,
+            window,
+            |root, state, ev: &InputEvent, window, cx| {
+                root.handle_date_input_event(
+                    DatePickerTarget::QuickLockUntilDate,
+                    state.clone(),
+                    ev,
+                    window,
+                    cx,
+                );
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &ql_until_time_input,
+            window,
+            |root, state, ev: &InputEvent, window, cx| {
+                root.handle_time_input_event(
+                    DatePickerTarget::QuickLockUntilDate,
+                    state.clone(),
+                    ev,
+                    window,
+                    cx,
+                );
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &ql_cooldown_val_input,
+            window,
+            |root, state, ev: &InputEvent, window, cx| {
+                let min_cd = root
+                    .find_existing_block("quick-lock")
+                    .filter(|b| b.is_locked_at(Utc::now()))
+                    .and_then(|b| match b.unlock_method {
+                        UnlockMethod::Cooldown { wait_secs } => {
+                            Some(wait_secs.max(MIN_COOLDOWN_SECS))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(MIN_COOLDOWN_SECS);
+                match ev {
+                    InputEvent::Change => {
+                        let raw = state.read(cx).value().to_string();
+                        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if digits != raw {
+                            state.update(cx, |s, cx| s.set_value(digits.clone(), window, cx));
+                        }
+                        if let Ok(v) = digits.parse::<u64>() {
+                            let cand = cooldown_to_secs(v.max(1), root.quick_cooldown_unit)
+                                .clamp(min_cd, MAX_COOLDOWN_SECS);
+                            root.quick_cooldown_secs = cand;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
+                    InputEvent::Blur => {
+                        let raw = state.read(cx).value().to_string();
+                        let parsed = raw.trim().parse::<u64>().unwrap_or(1).max(1);
+                        let cand = cooldown_to_secs(parsed, root.quick_cooldown_unit)
+                            .clamp(min_cd, MAX_COOLDOWN_SECS);
+                        let (disp_v, disp_u) =
+                            cooldown_display_parts(cand, root.quick_cooldown_unit);
+                        root.quick_cooldown_unit = disp_u;
+                        root.quick_cooldown_secs = cooldown_to_secs(disp_v, disp_u);
+                        state.update(cx, |s, cx| s.set_value(disp_v.to_string(), window, cx));
+                        root.save_quick_lock_prefs();
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                _ => {}
             },
         ));
 
@@ -439,28 +543,64 @@ impl DeadboltRoot {
                 }
             }));
         }
-        subscriptions.push(cx.subscribe(
-            &ed_win_start_input,
-            |root, state, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    let val = state.read(cx).value().to_string();
-                    if let Some(ed) = &mut root.editor {
-                        ed.new_win_start = val;
-                    }
-                    cx.notify();
-                }
+        subscriptions.push(cx.subscribe_in(
+            &ed_until_date_input,
+            window,
+            |root, state, ev: &InputEvent, window, cx| {
+                root.handle_date_input_event(
+                    DatePickerTarget::EditorUntilDate,
+                    state.clone(),
+                    ev,
+                    window,
+                    cx,
+                );
             },
         ));
-        subscriptions.push(cx.subscribe(
-            &ed_win_end_input,
-            |root, state, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
+        subscriptions.push(cx.subscribe_in(
+            &ed_until_time_input,
+            window,
+            |root, state, ev: &InputEvent, window, cx| {
+                root.handle_time_input_event(
+                    DatePickerTarget::EditorUntilDate,
+                    state.clone(),
+                    ev,
+                    window,
+                    cx,
+                );
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &sched_edit_start_input,
+            window,
+            |root, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
                     let val = state.read(cx).value().to_string();
-                    if let Some(ed) = &mut root.editor {
-                        ed.new_win_end = val;
+                    if let Some(m) = root.schedule_modal.as_mut() {
+                        m.edit_start_hhmm = val;
                     }
                     cx.notify();
                 }
+                InputEvent::PressEnter { .. } => {
+                    root.apply_schedule_inspector_times(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &sched_edit_end_input,
+            window,
+            |root, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(m) = root.schedule_modal.as_mut() {
+                        m.edit_end_hhmm = val;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    root.apply_schedule_inspector_times(window, cx);
+                }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe(
@@ -658,56 +798,6 @@ impl DeadboltRoot {
             },
         ));
         subscriptions.push(cx.subscribe_in(
-            &ed_sched_days_input,
-            window,
-            |root, state, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    let raw = state.read(cx).value().to_string();
-                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if digits != raw {
-                        state.update(cx, |s, cx| s.set_value(digits.clone(), window, cx));
-                    }
-                    if let (Ok(v), Some(ed)) = (digits.parse::<u64>(), &mut root.editor) {
-                        ed.sched_days = v.min(365);
-                    }
-                    cx.notify();
-                }
-                InputEvent::Blur => {
-                    let v_str = root.editor.as_ref().map(|e| e.sched_days.to_string());
-                    if let Some(s_val) = v_str {
-                        state.update(cx, |s, cx| s.set_value(s_val, window, cx));
-                    }
-                    cx.notify();
-                }
-                _ => {}
-            },
-        ));
-        subscriptions.push(cx.subscribe_in(
-            &ed_sched_hours_input,
-            window,
-            |root, state, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    let raw = state.read(cx).value().to_string();
-                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if digits != raw {
-                        state.update(cx, |s, cx| s.set_value(digits.clone(), window, cx));
-                    }
-                    if let (Ok(v), Some(ed)) = (digits.parse::<u64>(), &mut root.editor) {
-                        ed.sched_hours = v.min(23);
-                    }
-                    cx.notify();
-                }
-                InputEvent::Blur => {
-                    let v_str = root.editor.as_ref().map(|e| e.sched_hours.to_string());
-                    if let Some(s_val) = v_str {
-                        state.update(cx, |s, cx| s.set_value(s_val, window, cx));
-                    }
-                    cx.notify();
-                }
-                _ => {}
-            },
-        ));
-        subscriptions.push(cx.subscribe_in(
             &ed_allowance_mins_input,
             window,
             |root, state, ev: &InputEvent, window, cx| match ev {
@@ -848,50 +938,66 @@ impl DeadboltRoot {
             },
         ));
         subscriptions.push(cx.subscribe_in(
-            &ed_cooldown_secs_input,
+            &ed_cooldown_val_input,
             window,
-            |root, state, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    let raw = state.read(cx).value().to_string();
-                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if digits != raw {
-                        state.update(cx, |s, cx| s.set_value(digits.clone(), window, cx));
+            |root, state, ev: &InputEvent, window, cx| {
+                let min_s = root
+                    .editor
+                    .as_ref()
+                    .and_then(|e| root.find_existing_block(&e.profile.id))
+                    .filter(|b| b.is_locked_at(Utc::now()))
+                    .and_then(|b| match b.unlock_method {
+                        UnlockMethod::Cooldown { wait_secs } => {
+                            Some(wait_secs.max(MIN_COOLDOWN_SECS))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(MIN_COOLDOWN_SECS);
+                match ev {
+                    InputEvent::Change => {
+                        let raw = state.read(cx).value().to_string();
+                        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if digits != raw {
+                            state.update(cx, |s, cx| s.set_value(digits.clone(), window, cx));
+                        }
+                        if let Ok(v) = digits.parse::<u64>() {
+                            if let Some(ed) = &mut root.editor {
+                                ed.cooldown_val = v.max(1);
+                                let wait = cooldown_to_secs(ed.cooldown_val, ed.cooldown_unit)
+                                    .clamp(min_s, MAX_COOLDOWN_SECS);
+                                if let UnlockMethod::Cooldown { wait_secs } =
+                                    &mut ed.profile.unlock_method
+                                {
+                                    *wait_secs = wait;
+                                }
+                            }
+                        }
+                        cx.notify();
                     }
-                    if let Ok(v) = digits.parse::<u64>() {
-                        let min_s = root
-                            .editor
-                            .as_ref()
-                            .and_then(|e| root.find_existing_block(&e.profile.id))
-                            .filter(|b| b.is_locked_at(Utc::now()))
-                            .and_then(|b| match b.unlock_method {
-                                UnlockMethod::Cooldown { wait_secs } => Some(wait_secs),
-                                _ => None,
-                            })
-                            .unwrap_or(5);
-                        if let Some(ed) = &mut root.editor {
+                    InputEvent::Blur => {
+                        let v_str = root.editor.as_mut().and_then(|ed| {
                             if let UnlockMethod::Cooldown { wait_secs } =
                                 &mut ed.profile.unlock_method
                             {
-                                *wait_secs = v.clamp(min_s.max(5), 86_400);
+                                let cand = cooldown_to_secs(ed.cooldown_val.max(1), ed.cooldown_unit)
+                                    .clamp(min_s, MAX_COOLDOWN_SECS);
+                                let (disp_v, disp_u) =
+                                    cooldown_display_parts(cand, ed.cooldown_unit);
+                                ed.cooldown_unit = disp_u;
+                                ed.cooldown_val = disp_v;
+                                *wait_secs = cooldown_to_secs(disp_v, disp_u);
+                                Some(disp_v.to_string())
+                            } else {
+                                None
                             }
+                        });
+                        if let Some(s_val) = v_str {
+                            state.update(cx, |s, cx| s.set_value(s_val, window, cx));
                         }
+                        cx.notify();
                     }
-                    cx.notify();
+                    _ => {}
                 }
-                InputEvent::Blur => {
-                    let v_str = root.editor.as_ref().and_then(|e| {
-                        if let UnlockMethod::Cooldown { wait_secs } = e.profile.unlock_method {
-                            Some(wait_secs.to_string())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(s_val) = v_str {
-                        state.update(cx, |s, cx| s.set_value(s_val, window, cx));
-                    }
-                    cx.notify();
-                }
-                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe(
@@ -1016,9 +1122,11 @@ impl DeadboltRoot {
             yt_resolving: false,
             profile_search_input,
             quick_mins_input,
+            ql_until_date_input,
+            ql_until_time_input,
             quick_sites_input,
             quick_random_slider,
-            quick_cooldown_slider,
+            ql_cooldown_val_input,
             active_extend_inputs: HashMap::new(),
             editor_name_input,
             app_search_input,
@@ -1029,23 +1137,26 @@ impl DeadboltRoot {
             yt_input,
             ed_timer_hours_input,
             ed_timer_mins_input,
-            ed_sched_days_input,
-            ed_sched_hours_input,
-            ed_win_start_input,
-            ed_win_end_input,
+            ed_until_date_input,
+            ed_until_time_input,
             ed_allowance_mins_input,
             ed_routine_work_input,
             ed_routine_break_input,
             ed_routine_cycles_input,
             ed_passcode_input,
             ed_passcode_confirm_input,
-            ed_cooldown_secs_input,
+            ed_cooldown_val_input,
             ed_random_chars_slider,
+            sched_edit_start_input,
+            sched_edit_end_input,
             unlock_random_input,
             unlock_passcode_input,
             random_paste_flagged: false,
             quick_name: ql.name,
             quick_mins: ql.mins,
+            quick_until_mode: ql.until_mode,
+            quick_until_date_str,
+            quick_until_time_str,
             quick_block_shorts: ql.block_shorts,
             quick_block_home: ql.block_home,
             quick_block_taskmgr: ql.block_taskmgr,
@@ -1053,7 +1164,13 @@ impl DeadboltRoot {
             quick_blocked_sites: ql.blocked_sites_text,
             quick_unlock_kind: ql.unlock_kind,
             quick_random_chars: ql.random_chars,
-            quick_cooldown_secs: ql.cooldown_secs,
+            quick_cooldown_secs: cooldown_to_secs(ql_cd_val, ql_cd_unit),
+            quick_cooldown_unit: ql_cd_unit,
+            calendar_popover: None,
+            date_picker_bounds: make_bounds_cells(),
+            suppress_date_change: false,
+            schedule_modal: None,
+            schedule_grid_bounds: make_grid_bounds_cell(),
             unlock_modal: None,
             tray,
             _single_instance: single_instance,
@@ -1130,6 +1247,7 @@ impl DeadboltRoot {
 
     pub fn switch_view(&mut self, next: NavView, cx: &mut Context<Self>) {
         if self.active_view != next {
+            self.calendar_popover = None;
             self.prev_nav_idx = Self::nav_index(self.active_view);
             self.active_view = next;
             self.nav_anim_gen = self.nav_anim_gen.wrapping_add(1);
@@ -1414,6 +1532,9 @@ impl DeadboltRoot {
     pub fn save_quick_lock_prefs(&mut self) {
         self.prefs.quick_lock.name = self.quick_name.clone();
         self.prefs.quick_lock.mins = self.quick_mins;
+        self.prefs.quick_lock.until_mode = self.quick_until_mode;
+        self.prefs.quick_lock.until_date_str = self.quick_until_date_str.clone();
+        self.prefs.quick_lock.until_time_str = self.quick_until_time_str.clone();
         self.prefs.quick_lock.block_shorts = self.quick_block_shorts;
         self.prefs.quick_lock.block_home = self.quick_block_home;
         self.prefs.quick_lock.block_taskmgr = self.quick_block_taskmgr;
@@ -1422,6 +1543,7 @@ impl DeadboltRoot {
         self.prefs.quick_lock.unlock_kind = self.quick_unlock_kind;
         self.prefs.quick_lock.random_chars = self.quick_random_chars;
         self.prefs.quick_lock.cooldown_secs = self.quick_cooldown_secs;
+        self.prefs.quick_lock.cooldown_unit = self.quick_cooldown_unit;
         self.prefs.save();
     }
 
@@ -1441,6 +1563,7 @@ impl DeadboltRoot {
     }
 
     pub fn open_unlock_modal(&mut self, block: &BlockProfile, cx: &mut Context<Self>) {
+        self.calendar_popover = None;
         if matches!(block.unlock_method, UnlockMethod::Unbreakable) {
             self.push_toast(
                 "Action Blocked",
@@ -1535,6 +1658,15 @@ impl DeadboltRoot {
             }
         }
 
+        let prev_snapshot = self.editor.as_ref().map(|e| {
+            (
+                e.profile.id.clone(),
+                e.until_date_str.clone(),
+                e.until_time_str.clone(),
+                e.timer_hours,
+                e.timer_mins,
+            )
+        });
         self.service_status = Some(st);
         let blocks: &[BlockProfile] = self
             .service_status
@@ -1547,6 +1679,43 @@ impl DeadboltRoot {
             &mut self.editor,
             now,
         );
+        if let Some(ed) = self.editor.as_ref().cloned() {
+            match prev_snapshot {
+                None => self.sync_editor_inputs(&ed, window, cx),
+                Some((prev_id, prev_d, prev_t, prev_th, prev_tm)) => {
+                    if prev_id != ed.profile.id {
+                        self.sync_editor_inputs(&ed, window, cx);
+                    } else {
+                        if prev_d != ed.until_date_str {
+                            self.set_input_value_suppressed(
+                                &self.ed_until_date_input.clone(),
+                                ed.until_date_str.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                        if prev_t != ed.until_time_str {
+                            self.set_input_value_suppressed(
+                                &self.ed_until_time_input.clone(),
+                                ed.until_time_str.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                        if prev_th != ed.timer_hours {
+                            self.ed_timer_hours_input.update(cx, |s, cx| {
+                                s.set_value(ed.timer_hours.to_string(), window, cx)
+                            });
+                        }
+                        if prev_tm != ed.timer_mins {
+                            self.ed_timer_mins_input.update(cx, |s, cx| {
+                                s.set_value(ed.timer_mins.to_string(), window, cx)
+                            });
+                        }
+                    }
+                }
+            }
+        }
         self.rebuild_block_caches(cx);
     }
 
@@ -1574,7 +1743,7 @@ impl DeadboltRoot {
                     self.quick_mins_input.update(cx, |s, cx| {
                         s.set_value(mins.to_string(), window, cx);
                     });
-                    self.arm_quick_lock();
+                    self.arm_quick_lock(Some(mins), cx);
                 }
                 TrayAction::QuitApp => {
                     self.allow_exit = true;
@@ -1783,7 +1952,7 @@ impl DeadboltRoot {
             if st.locked || st.fail_closed_tamper {
                 let rem = st.effective_rule.remaining_monotonic_secs;
                 if rem > 0 {
-                    format!("Deadbolt — LOCKED ({})", format_hms(rem))
+                    format!("Deadbolt — LOCKED ({})", format_duration_human(rem))
                 } else {
                     "Deadbolt — LOCKED".to_string()
                 }
@@ -1796,10 +1965,51 @@ impl DeadboltRoot {
         self.tray.update_tooltip(&tip);
     }
 
-    pub fn arm_quick_lock(&mut self) {
+    pub fn arm_quick_lock(
+        &mut self,
+        force_duration_mins: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Utc::now();
+        let active_ql = self
+            .find_existing_block("quick-lock")
+            .filter(|b| b.is_locked_at(now))
+            .cloned();
+
+        let (duration_secs, until_utc) = if let Some(mins) = force_duration_mins {
+            (mins.max(1) * 60, None)
+        } else {
+            let until_mode = match active_ql.as_ref().map(|b| &b.lock_type) {
+                Some(LockType::UntilDate { .. }) => true,
+                Some(_) => false,
+                None => self.quick_until_mode,
+            };
+            if until_mode {
+                let min_until = active_ql.as_ref().and_then(|b| match b.lock_type {
+                    LockType::UntilDate { lock_end_utc } => Some(lock_end_utc),
+                    _ => None,
+                });
+                match eval_until_preview(
+                    &self.quick_until_date_str,
+                    &self.quick_until_time_str,
+                    now,
+                    min_until,
+                ) {
+                    Ok((target, _)) => (0, Some(target)),
+                    Err(err) => {
+                        self.push_toast("Validation Error", err, true, cx);
+                        return;
+                    }
+                }
+            } else {
+                (self.quick_mins.max(1) * 60, None)
+            }
+        };
+
         let block = build_quick_lock_profile(&QuickLockConfig {
             name: self.quick_name.clone(),
             mins: self.quick_mins,
+            until_utc,
             block_shorts: self.quick_block_shorts,
             block_home: self.quick_block_home,
             block_taskmgr: self.quick_block_taskmgr,
@@ -1816,10 +2026,11 @@ impl DeadboltRoot {
             .map(|w| w.domains.clone())
             .unwrap_or_default();
         self.selected_block_id = Some(block.id.clone());
+        self.calendar_popover = None;
         self.save_quick_lock_prefs();
         self.ipc.send(IpcCommand::StartQuickLock {
-            duration_secs: self.quick_mins.max(1) * 60,
-            until_utc: None,
+            duration_secs,
+            until_utc,
             name: Some(block.name),
             domains,
             block_shorts: Some(self.quick_block_shorts),
@@ -1837,6 +2048,17 @@ impl DeadboltRoot {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "escape" {
+            if self.calendar_popover.is_some() {
+                self.calendar_popover = None;
+                cx.notify();
+                return;
+            }
+            if self.schedule_modal.is_some() {
+                self.schedule_modal = None;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
             if self.update_modal.is_some() {
                 if !self.update_installing {
                     self.update_modal = None;
@@ -1855,6 +2077,27 @@ impl DeadboltRoot {
                 self.settings_open = false;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
+                return;
+            }
+        }
+        if matches!(event.keystroke.key.as_str(), "delete" | "backspace")
+            && self
+                .schedule_modal
+                .as_ref()
+                .is_some_and(|m| m.grid.selected.is_some())
+        {
+            let start_focused = self
+                .sched_edit_start_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let end_focused = self
+                .sched_edit_end_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            if !start_focused && !end_focused {
+                self.delete_selected_schedule_block(window, cx);
                 return;
             }
         }
@@ -2234,6 +2477,12 @@ impl Render for DeadboltRoot {
                             .child(body),
                     ),
             )
+            .when_some(self.render_calendar_popover(window, cx), |this, pop| {
+                this.child(pop)
+            })
+            .when_some(self.render_schedule_modal(window, cx), |this, modal| {
+                this.child(modal)
+            })
             .when_some(self.render_settings_drawer(window, cx), |this, drawer| {
                 this.child(drawer)
             })

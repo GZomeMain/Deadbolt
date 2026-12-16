@@ -30,7 +30,6 @@ pub enum CooldownUnit {
 }
 
 impl CooldownUnit {
-    #[allow(dead_code)] // Consumed in Task 5 UI
     pub fn label(self) -> &'static str {
         match self {
             Self::Secs => "s",
@@ -39,19 +38,33 @@ impl CooldownUnit {
             Self::Days => "d",
         }
     }
+
+    pub fn multiplier_secs(self) -> u64 {
+        match self {
+            Self::Secs => 1,
+            Self::Mins => 60,
+            Self::Hours => 3600,
+            Self::Days => 86_400,
+        }
+    }
 }
 
 /// Converts `(val, unit)` to cooldown seconds clamped to `5..=2_592_000` (5s..=30d).
-#[allow(dead_code)] // Consumed in Task 5 UI
 pub fn cooldown_to_secs(val: u64, unit: CooldownUnit) -> u64 {
-    let mult = match unit {
-        CooldownUnit::Secs => 1,
-        CooldownUnit::Mins => 60,
-        CooldownUnit::Hours => 3600,
-        CooldownUnit::Days => 86_400,
-    };
-    val.saturating_mul(mult)
+    val.saturating_mul(unit.multiplier_secs())
         .clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS)
+}
+
+/// Returns `(display_value, unit)` for a cooldown wait in seconds, keeping `preferred_unit`
+/// if evenly divisible, otherwise picking the largest exact unit.
+pub fn cooldown_display_parts(secs: u64, preferred_unit: CooldownUnit) -> (u64, CooldownUnit) {
+    let clamped = secs.clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS);
+    let mult = preferred_unit.multiplier_secs();
+    if clamped % mult == 0 {
+        (clamped / mult, preferred_unit)
+    } else {
+        secs_to_cooldown_parts(clamped)
+    }
 }
 
 /// Decomposes cooldown seconds into `(value, unit)` picking the largest exact unit.
@@ -161,20 +174,13 @@ pub struct BlockEditorState {
     pub timer_mins: u64,
     pub until_date_str: String,
     pub until_time_str: String,
-    pub sched_days: u64,
-    pub sched_hours: u64,
-    pub new_win_days: [bool; 7],
-    pub new_win_start: String,
-    pub new_win_end: String,
     pub allowance_mins: u64,
     pub routine_work_mins: u64,
     pub routine_break_mins: u64,
     pub routine_cycles: u32,
     pub passcode_new: String,
     pub passcode_confirm: String,
-    #[allow(dead_code)] // Consumed in Task 5 UI
     pub cooldown_val: u64,
-    #[allow(dead_code)] // Consumed in Task 5 UI
     pub cooldown_unit: CooldownUnit,
 }
 
@@ -188,17 +194,6 @@ impl BlockEditorState {
                 (total_m / 60, total_m % 60)
             }
             _ => (1, 0),
-        };
-
-        let (sched_days, sched_hours) = match &profile.lock_type {
-            LockType::Schedule {
-                lock_end_utc: Some(end),
-                ..
-            } => {
-                let hrs = ((*end - now).num_hours().max(1)) as u64;
-                (hrs / 24, hrs % 24)
-            }
-            _ => (7, 0),
         };
 
         let (until_date_str, until_time_str) = match &profile.lock_type {
@@ -247,11 +242,6 @@ impl BlockEditorState {
             timer_mins,
             until_date_str,
             until_time_str,
-            sched_days,
-            sched_hours,
-            new_win_days: [true, true, true, true, true, false, false],
-            new_win_start: "09:00".into(),
-            new_win_end: "17:00".into(),
             allowance_mins,
             routine_work_mins,
             routine_break_mins,
@@ -279,6 +269,7 @@ impl BlockEditorState {
 pub struct QuickLockConfig {
     pub name: String,
     pub mins: u64,
+    pub until_utc: Option<DateTime<Utc>>,
     pub block_shorts: bool,
     pub block_home: bool,
     pub block_taskmgr: bool,
@@ -346,8 +337,11 @@ pub fn build_quick_lock_profile(cfg: &QuickLockConfig) -> BlockProfile {
             websites,
             block_pip: cfg.block_pip,
         },
-        lock_type: LockType::Timer {
-            remaining_monotonic_secs: cfg.mins.max(1) * 60,
+        lock_type: match cfg.until_utc {
+            Some(lock_end_utc) => LockType::UntilDate { lock_end_utc },
+            None => LockType::Timer {
+                remaining_monotonic_secs: cfg.mins.max(1) * 60,
+            },
         },
         unlock_method,
     }
@@ -1237,6 +1231,42 @@ mod tests {
             Some(&LockType::UntilDate {
                 lock_end_utc: extended
             })
+        );
+    }
+
+    #[test]
+    fn quick_lock_profile_supports_until_date_and_multiday_cooldown() {
+        let target = Utc::now() + chrono::Duration::days(5);
+        let profile = build_quick_lock_profile(&QuickLockConfig {
+            name: "Exam Week".into(),
+            mins: 30,
+            until_utc: Some(target),
+            block_shorts: true,
+            block_home: true,
+            block_taskmgr: true,
+            block_pip: false,
+            blocked_sites_text: "reddit.com, x.com".into(),
+            unlock_kind: 1,
+            random_chars: 32,
+            cooldown_secs: 604_800,
+        });
+        assert_eq!(
+            profile.lock_type,
+            LockType::UntilDate {
+                lock_end_utc: target
+            }
+        );
+        assert_eq!(
+            profile.unlock_method,
+            UnlockMethod::Cooldown { wait_secs: 604_800 }
+        );
+        assert_eq!(
+            cooldown_display_parts(3600, CooldownUnit::Mins),
+            (60, CooldownUnit::Mins)
+        );
+        assert_eq!(
+            cooldown_display_parts(3600, CooldownUnit::Days),
+            (1, CooldownUnit::Hours)
         );
     }
 }

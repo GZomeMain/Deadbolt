@@ -26,7 +26,6 @@ pub fn default_until_local_dmy_hm(now: DateTime<Utc>) -> (String, String) {
 /// - Deletions (`next` shorter than `prev`) never re-insert trailing slashes or auto-pad.
 /// - Typing `"3/"` auto-pads to `"03/"`, and `"03/4/"` auto-pads to `"03/04/"`.
 /// - Continuous digits (e.g. `"03042027"`) auto-insert `'/'` at day and month boundaries.
-#[allow(dead_code)] // Consumed in Task 5 UI
 pub fn format_dmy_live(prev: &str, next: &str) -> String {
     let prev_chars = prev.chars().count();
     let next_chars = next.chars().count();
@@ -167,7 +166,6 @@ pub fn parse_dmy(raw: &str) -> Option<NaiveDate> {
 
 /// Normalizes valid date input (`d/m/yyyy`, `d/m/yy`, `ddmmyyyy`, or `d/m` inferred from `today`)
 /// into `"dd/mm/yyyy"` on blur/submit, or returns `None` if invalid.
-#[allow(dead_code)] // Consumed in Task 5 UI
 pub fn normalize_dmy_on_blur(raw: &str, today: NaiveDate) -> Option<String> {
     if let Some(date) = parse_dmy(raw) {
         return Some(format_dmy(date));
@@ -238,7 +236,6 @@ pub fn parse_dmy_hm_to_utc(date_str: &str, time_str: &str) -> Result<DateTime<Ut
 }
 
 /// Generates a 42-cell (6 rows × 7 columns, Monday-first) calendar grid for `(year, month)`.
-#[allow(dead_code)] // Consumed in Task 5 UI
 pub fn month_calendar_cells(year: i32, month: u32) -> Vec<Option<NaiveDate>> {
     let Some(first) = NaiveDate::from_ymd_opt(year, month, 1) else {
         return vec![None; 42];

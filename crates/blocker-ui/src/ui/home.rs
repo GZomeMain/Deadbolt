@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use gpui_kit::component::animation::cubic_bezier;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -8,6 +8,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
 use gpui_kit::{
     div, ease_out_quint, prelude::FluentBuilder as _, px, Animation, AnimationExt as _, Context,
@@ -18,11 +19,13 @@ use shared::protocol::BrowserHeartbeatStatus;
 use shared::schema::{format_target_summary, BlockProfile, LockType, UnlockMethod};
 
 use crate::core::actions::{
-    default_duration_label, format_hms, lock_accent_tone, lock_type_badge_info,
-    unlock_method_badge_info, NavView,
+    cooldown_display_parts, cooldown_to_secs, default_duration_label, format_duration_human,
+    format_hms, lock_accent_tone, lock_type_badge_info, secs_to_cooldown_parts,
+    unlock_method_badge_info, CooldownUnit, NavView, MAX_COOLDOWN_SECS, MIN_COOLDOWN_SECS,
 };
 use crate::core::ipc_client::IpcCommand;
 use crate::theme;
+use crate::ui::date_picker::{eval_until_preview, DatePickerTarget};
 use crate::ui::shell::DeadboltRoot;
 use crate::ui::widgets;
 
@@ -215,6 +218,44 @@ impl DeadboltRoot {
                 .unwrap_or_else(|| format!("{} active locks", active_blocks.len()))
         };
 
+        let hero_until_sub = {
+            let dated_until = active_blocks.iter().any(|b| {
+                matches!(
+                    b.lock_type,
+                    LockType::UntilDate { .. }
+                        | LockType::Schedule {
+                            lock_end_utc: Some(_),
+                            ..
+                        }
+                )
+            });
+            let end_utc = self
+                .service_status
+                .as_ref()
+                .and_then(|s| s.effective_rule.locked_until_utc);
+            if rem >= 86_400 {
+                let mut s = format_duration_human(rem);
+                if dated_until {
+                    if let Some(u) = end_utc {
+                        s.push_str(&format!(
+                            " · Unlocks {}",
+                            u.with_timezone(&Local).format("%d/%m/%Y %H:%M")
+                        ));
+                    }
+                }
+                Some(s)
+            } else if dated_until {
+                end_utc.map(|u| {
+                    format!(
+                        "Unlocks {}",
+                        u.with_timezone(&Local).format("%d/%m/%Y %H:%M")
+                    )
+                })
+            } else {
+                None
+            }
+        };
+
         let expand_id = ElementId::Name(format!("hero-expand-{}", self.hero_anim_gen).into());
 
         widgets::card()
@@ -280,6 +321,15 @@ impl DeadboltRoot {
                                         "ACTIVE".to_string()
                                     }),
                             )
+                            .when_some(hero_until_sub, |col, sub| {
+                                col.child(
+                                    div()
+                                        .font_family(theme::font_mono())
+                                        .text_xs()
+                                        .text_color(theme::accent())
+                                        .child(sub),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_xs()
@@ -316,7 +366,14 @@ impl DeadboltRoot {
                         let accent = theme::tone_hsla(lock_accent_tone(block, now));
                         let (lt_label, lt_tone) = lock_type_badge_info(&block.lock_type, now);
                         let (um_label, um_tone) = unlock_method_badge_info(&block.unlock_method);
-                        let is_allowance = matches!(block.lock_type, LockType::Allowance { .. });
+                        let can_extend = !matches!(
+                            block.lock_type,
+                            LockType::Allowance { .. }
+                                | LockType::Schedule {
+                                    lock_end_utc: None,
+                                    ..
+                                }
+                        );
                         let is_unbreakable =
                             matches!(block.unlock_method, UnlockMethod::Unbreakable);
                         let block_id_15 = block.id.clone();
@@ -390,7 +447,7 @@ impl DeadboltRoot {
                                                 h_flex()
                                                     .items_center()
                                                     .gap_1p5()
-                                                    .when(!is_allowance, |this| {
+                                                    .when(can_extend, |this| {
                                                         this.child(
                                                             Button::new(ElementId::Name(
                                                                 format!("ext15-{}", block.id).into(),
@@ -743,8 +800,74 @@ impl DeadboltRoot {
         active_blocks: &[&BlockProfile],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ql_active = active_blocks.iter().any(|b| b.id == "quick-lock");
+        let now = Utc::now();
+        let active_ql = active_blocks.iter().copied().find(|b| b.id == "quick-lock");
+        let ql_active = active_ql.is_some();
+        let effective_until_mode = match active_ql.map(|b| &b.lock_type) {
+            Some(LockType::UntilDate { .. }) => true,
+            Some(_) => false,
+            None => self.quick_until_mode,
+        };
+        let min_ql_until = active_ql.and_then(|b| match b.lock_type {
+            LockType::UntilDate { lock_end_utc } => Some(lock_end_utc),
+            _ => None,
+        });
+        let min_ql_cd = active_ql
+            .and_then(|b| match b.unlock_method {
+                UnlockMethod::Cooldown { wait_secs } => Some(wait_secs.max(MIN_COOLDOWN_SECS)),
+                _ => None,
+            })
+            .unwrap_or(MIN_COOLDOWN_SECS);
         let reveal_id = ElementId::Name(format!("ql-unlock-reveal-{}", self.unlock_reveal_gen).into());
+
+        let mode_track = {
+            let mode_tooltip = "Lock type cannot be switched while Quick Lock is running";
+            let dur_btn = widgets::segmented_button(
+                "ql-mode-dur",
+                "Duration",
+                !effective_until_mode,
+                !ql_active,
+            )
+            .flex_1()
+            .when(!ql_active && effective_until_mode, |b| {
+                b.on_click(cx.listener(|root, _, _, cx| {
+                    root.quick_until_mode = false;
+                    root.calendar_popover = None;
+                    root.save_quick_lock_prefs();
+                    cx.notify();
+                }))
+            });
+            let until_btn = widgets::segmented_button(
+                "ql-mode-until",
+                "Until Date",
+                effective_until_mode,
+                !ql_active,
+            )
+            .flex_1()
+            .when(!ql_active && !effective_until_mode, |b| {
+                b.on_click(cx.listener(|root, _, _, cx| {
+                    root.quick_until_mode = true;
+                    root.save_quick_lock_prefs();
+                    cx.notify();
+                }))
+            });
+            widgets::segmented_track()
+                .w_full()
+                .child(if ql_active {
+                    dur_btn
+                        .tooltip(move |w, cx| Tooltip::new(mode_tooltip).build(w, cx))
+                        .into_any_element()
+                } else {
+                    dur_btn.into_any_element()
+                })
+                .child(if ql_active {
+                    until_btn
+                        .tooltip(move |w, cx| Tooltip::new(mode_tooltip).build(w, cx))
+                        .into_any_element()
+                } else {
+                    until_btn.into_any_element()
+                })
+        };
 
         widgets::card()
             .p_5()
@@ -759,53 +882,97 @@ impl DeadboltRoot {
                         this.child(widgets::status_tag("RUNNING", theme::accent()))
                     }),
             )
-            // Segmented duration picker + custom minutes
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        widgets::segmented_track().children(
-                            [(15u64, "15m"), (30, "30m"), (60, "1h"), (120, "2h")]
-                                .into_iter()
-                                .map(|(mins, lbl)| {
-                                    let selected = self.quick_mins == mins;
-                                    widgets::segmented_button(
-                                        ElementId::Name(format!("ql-dur-{mins}").into()),
-                                        lbl,
-                                        selected,
-                                        true,
-                                    )
-                                    .on_click(cx.listener(move |root, _, window, cx| {
-                                        root.quick_mins = mins;
-                                        root.quick_mins_input.update(cx, |s, cx| {
-                                            s.set_value(mins.to_string(), window, cx);
-                                        });
-                                        root.save_quick_lock_prefs();
-                                        cx.notify();
-                                    }))
+            // Duration vs Until Date mode switch
+            .child(mode_track)
+            // Duration presets OR Until Date compact picker
+            .when(!effective_until_mode, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            widgets::segmented_track().children(
+                                [(15u64, "15m"), (30, "30m"), (60, "1h"), (120, "2h")]
+                                    .into_iter()
+                                    .map(|(mins, lbl)| {
+                                        let selected = self.quick_mins == mins;
+                                        widgets::segmented_button(
+                                            ElementId::Name(format!("ql-dur-{mins}").into()),
+                                            lbl,
+                                            selected,
+                                            true,
+                                        )
+                                        .on_click(cx.listener(move |root, _, window, cx| {
+                                            root.quick_mins = mins;
+                                            root.quick_mins_input.update(cx, |s, cx| {
+                                                s.set_value(mins.to_string(), window, cx);
+                                            });
+                                            root.save_quick_lock_prefs();
+                                            cx.notify();
+                                        }))
+                                    }),
+                            ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .w(px(58.0))
+                                        .child(Input::new(&self.quick_mins_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("min"),
+                                ),
+                        ),
+                )
+            })
+            .when(effective_until_mode, |this| {
+                let preview = eval_until_preview(
+                    &self.quick_until_date_str,
+                    &self.quick_until_time_str,
+                    now,
+                    min_ql_until,
+                );
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(self.render_date_time_picker(
+                            DatePickerTarget::QuickLockUntilDate,
+                            &self.quick_until_date_str,
+                            &self.quick_until_time_str,
+                            min_ql_until,
+                            false,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .font_family(theme::font_mono())
+                                .text_xs()
+                                .text_color(if preview.is_ok() {
+                                    theme::text_secondary()
+                                } else {
+                                    theme::crimson()
+                                })
+                                .child(match preview {
+                                    Ok((t, rem)) => format!(
+                                        "Unlocks {} · {} ({})",
+                                        t.with_timezone(&Local).format("%d/%m/%Y %H:%M"),
+                                        format_hms(rem),
+                                        format_duration_human(rem),
+                                    ),
+                                    Err(e) => e,
                                 }),
                         ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .w(px(58.0))
-                                    .child(Input::new(&self.quick_mins_input).small()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child("min"),
-                            ),
-                    ),
-            )
+                )
+            })
             // Animated Switch toggles
             .child(
                 v_flex()
@@ -926,9 +1093,19 @@ impl DeadboltRoot {
                         )
                     })
                     .when(self.quick_unlock_kind == 1, |this| {
+                        let presets = [
+                            ("30s", 30u64),
+                            ("5m", 300),
+                            ("15m", 900),
+                            ("1h", 3600),
+                            ("6h", 21_600),
+                            ("24h", 86_400),
+                            ("3d", 259_200),
+                            ("7d", 604_800),
+                        ];
                         this.child(
                             v_flex()
-                                .gap_1p5()
+                                .gap_2()
                                 .pt_1()
                                 .with_animation(
                                     reveal_id.clone(),
@@ -951,10 +1128,115 @@ impl DeadboltRoot {
                                                 .font_family(theme::font_mono())
                                                 .text_xs()
                                                 .text_color(theme::text_primary())
-                                                .child(format!("{} sec", self.quick_cooldown_secs)),
+                                                .child(format_duration_human(
+                                                    self.quick_cooldown_secs,
+                                                )),
                                         ),
                                 )
-                                .child(Slider::new(&self.quick_cooldown_slider)),
+                                .child(
+                                    widgets::segmented_track().flex_wrap().children(
+                                        presets.into_iter().map(|(lbl, secs)| {
+                                            let allowed = secs >= min_ql_cd;
+                                            let selected = self.quick_cooldown_secs == secs;
+                                            widgets::segmented_button(
+                                                ElementId::Name(format!("ql-cd-{secs}").into()),
+                                                lbl,
+                                                selected,
+                                                allowed,
+                                            )
+                                            .when(allowed, |b| {
+                                                b.on_click(cx.listener(
+                                                    move |root, _, window, cx| {
+                                                        let (v, u) = secs_to_cooldown_parts(secs);
+                                                        root.quick_cooldown_secs = secs;
+                                                        root.quick_cooldown_unit = u;
+                                                        root.ql_cooldown_val_input.update(
+                                                            cx,
+                                                            |s, cx| {
+                                                                s.set_value(
+                                                                    v.to_string(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                        root.save_quick_lock_prefs();
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(64.0))
+                                                .child(Input::new(&self.ql_cooldown_val_input).small()),
+                                        )
+                                        .child(
+                                            widgets::segmented_track().children(
+                                                [
+                                                    CooldownUnit::Secs,
+                                                    CooldownUnit::Mins,
+                                                    CooldownUnit::Hours,
+                                                    CooldownUnit::Days,
+                                                ]
+                                                .into_iter()
+                                                .map(|unit| {
+                                                    let selected =
+                                                        self.quick_cooldown_unit == unit;
+                                                    widgets::segmented_button(
+                                                        ElementId::Name(
+                                                            format!("ql-cd-u-{}", unit.label())
+                                                                .into(),
+                                                        ),
+                                                        unit.label(),
+                                                        selected,
+                                                        true,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |root, _, window, cx| {
+                                                            let raw_v = root
+                                                                .ql_cooldown_val_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .parse::<u64>()
+                                                                .unwrap_or(1)
+                                                                .max(1);
+                                                            let cand = cooldown_to_secs(raw_v, unit)
+                                                                .clamp(
+                                                                    min_ql_cd,
+                                                                    MAX_COOLDOWN_SECS,
+                                                                );
+                                                            let (disp_v, disp_u) =
+                                                                cooldown_display_parts(cand, unit);
+                                                            root.quick_cooldown_unit = disp_u;
+                                                            root.quick_cooldown_secs =
+                                                                cooldown_to_secs(disp_v, disp_u);
+                                                            root.ql_cooldown_val_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(
+                                                                        disp_v.to_string(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            root.save_quick_lock_prefs();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                }),
+                                            ),
+                                        ),
+                                ),
                         )
                     }),
             )
@@ -964,13 +1246,15 @@ impl DeadboltRoot {
                     .primary()
                     .w_full()
                     .icon(Icon::default().path("icons/lock.svg").size(px(14.0)))
-                    .label(if ql_active {
+                    .label(if ql_active && effective_until_mode {
+                        "Update Quick Lock Date"
+                    } else if ql_active {
                         "Extend Quick Lock"
                     } else {
                         "Start Quick Lock"
                     })
                     .on_click(cx.listener(|root, _, _, cx| {
-                        root.arm_quick_lock();
+                        root.arm_quick_lock(None, cx);
                         cx.notify();
                     })),
             )

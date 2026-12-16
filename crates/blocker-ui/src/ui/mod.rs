@@ -1,7 +1,9 @@
 pub mod activity;
 pub mod blocks;
 pub mod browsers;
+pub mod date_picker;
 pub mod home;
+pub mod schedule_modal;
 pub mod settings_drawer;
 pub mod shell;
 pub mod toasts;

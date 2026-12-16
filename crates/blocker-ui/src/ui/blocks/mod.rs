@@ -41,7 +41,7 @@ use crate::ui::widgets;
 
 const SUBTAB_WIDTH: f32 = 88.0;
 const SUBTAB_GAP: f32 = 4.0;
-pub(super) const LOCKED_TOOLTIP: &str = "Locked: active locks can only be made stricter";
+pub(crate) const LOCKED_TOOLTIP: &str = "Locked: active locks can only be made stricter";
 
 actions!(
     deadbolt_blocks_menu,
@@ -80,18 +80,10 @@ impl DeadboltRoot {
             .update(cx, |s, cx| s.set_value(th, window, cx));
         self.ed_timer_mins_input
             .update(cx, |s, cx| s.set_value(tm, window, cx));
-        let sd = state.sched_days.to_string();
-        let sh = state.sched_hours.to_string();
-        self.ed_sched_days_input
-            .update(cx, |s, cx| s.set_value(sd, window, cx));
-        self.ed_sched_hours_input
-            .update(cx, |s, cx| s.set_value(sh, window, cx));
-        let ws = state.new_win_start.clone();
-        let we = state.new_win_end.clone();
-        self.ed_win_start_input
-            .update(cx, |s, cx| s.set_value(ws, window, cx));
-        self.ed_win_end_input
-            .update(cx, |s, cx| s.set_value(we, window, cx));
+        let ud = state.until_date_str.clone();
+        let ut = state.until_time_str.clone();
+        self.set_input_value_suppressed(&self.ed_until_date_input.clone(), ud, window, cx);
+        self.set_input_value_suppressed(&self.ed_until_time_input.clone(), ut, window, cx);
         let am = state.allowance_mins.to_string();
         self.ed_allowance_mins_input
             .update(cx, |s, cx| s.set_value(am, window, cx));
@@ -108,12 +100,9 @@ impl DeadboltRoot {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.ed_passcode_confirm_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        let cooldown_str = match &state.profile.unlock_method {
-            UnlockMethod::Cooldown { wait_secs } => wait_secs.to_string(),
-            _ => "300".to_string(),
-        };
-        self.ed_cooldown_secs_input
-            .update(cx, |s, cx| s.set_value(cooldown_str, window, cx));
+        let cooldown_val_str = state.cooldown_val.to_string();
+        self.ed_cooldown_val_input
+            .update(cx, |s, cx| s.set_value(cooldown_val_str, window, cx));
     }
 
     pub fn select_editor_profile(
@@ -124,6 +113,8 @@ impl DeadboltRoot {
         cx: &mut Context<Self>,
     ) {
         self.selected_block_id = Some(profile.id.clone());
+        self.calendar_popover = None;
+        self.schedule_modal = None;
         let st = BlockEditorState::from_profile(profile, is_new, Utc::now());
         self.sync_editor_inputs(&st, window, cx);
         self.editor = Some(st);
@@ -132,11 +123,51 @@ impl DeadboltRoot {
     }
 
     pub fn save_editor_profile(&mut self, arm_lock: bool, cx: &mut Context<Self>) {
-        let Some(ed) = self.editor.as_mut() else {
-            return;
+        let now = Utc::now();
+        let prepared = {
+            let Some(ed) = self.editor.as_mut() else {
+                return;
+            };
+            prepare_editor_profile_for_save(ed, arm_lock, now)
         };
-        match prepare_editor_profile_for_save(ed, arm_lock, Utc::now()) {
+        match prepared {
             Ok(profile) => {
+                if let Some(existing) = self.find_existing_block(&profile.id) {
+                    let locked = existing.is_locked_at(now);
+                    if locked {
+                        let valid_dates = match (&existing.lock_type, &profile.lock_type) {
+                            (
+                                LockType::UntilDate { lock_end_utc: old_e },
+                                LockType::UntilDate { lock_end_utc: new_e },
+                            ) => UiImmutabilityGuards::can_set_until_date(
+                                true,
+                                Some(*old_e),
+                                *new_e,
+                            ),
+                            (
+                                LockType::Schedule {
+                                    lock_end_utc: old_e,
+                                    ..
+                                },
+                                LockType::Schedule {
+                                    lock_end_utc: new_e,
+                                    ..
+                                },
+                            ) => UiImmutabilityGuards::can_set_schedule_end(true, *old_e, *new_e),
+                            _ => true,
+                        };
+                        if !valid_dates {
+                            self.push_toast(
+                                "Action Blocked",
+                                "Locked: cannot shorten or add an end date to an active lock.",
+                                true,
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
                 self.selected_block_id = Some(profile.id.clone());
                 self.ipc.send(IpcCommand::UpsertBlock(Box::new(profile)));
             }

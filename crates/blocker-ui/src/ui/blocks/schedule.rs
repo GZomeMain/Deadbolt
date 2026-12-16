@@ -1,16 +1,25 @@
-use chrono::{DateTime, Local, Utc, Weekday};
+use chrono::{DateTime, Local, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, Sizable as _};
-use gpui_kit::{div, prelude::FluentBuilder as _, px, Context, ElementId, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _};
-use shared::schema::{BlockProfile, LockType, ScheduleWindow};
-use crate::core::actions::format_hms;
-use crate::core::guards::{validate_hhmm, UiImmutabilityGuards};
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
+use gpui_kit::{
+    div, prelude::FluentBuilder as _, px, relative, Context, ElementId, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+};
+use shared::schema::{BlockProfile, LockType};
+
+use crate::core::actions::{format_duration_human, format_hms};
+use crate::core::date_input::{default_until_local_dmy_hm, parse_dmy_hm_to_utc};
+use crate::core::guards::UiImmutabilityGuards;
+use crate::core::schedule_grid::WeeklyGridState;
 use crate::theme;
+use crate::ui::date_picker::{eval_until_preview, DatePickerTarget};
+use crate::ui::schedule_modal::{format_utc_offset, format_weekly_hours, format_window_chip};
 use crate::ui::shell::DeadboltRoot;
 use crate::ui::widgets;
+
 use super::LOCKED_TOOLTIP;
 
 impl DeadboltRoot {
@@ -25,6 +34,14 @@ impl DeadboltRoot {
             return div().into_any_element();
         };
         let curr_lt = existing_block.map(|b| &b.lock_type);
+        let default_until_utc = parse_dmy_hm_to_utc(&ed.until_date_str, &ed.until_time_str)
+            .ok()
+            .filter(|dt| *dt > now)
+            .unwrap_or_else(|| {
+                let (d, t) = default_until_local_dmy_hm(now);
+                parse_dmy_hm_to_utc(&d, &t)
+                    .unwrap_or_else(|_| now + chrono::Duration::days(1))
+            });
 
         let variants = [
             (
@@ -35,11 +52,18 @@ impl DeadboltRoot {
                 },
             ),
             (
+                "lt-until-date",
+                "Until Date",
+                LockType::UntilDate {
+                    lock_end_utc: default_until_utc,
+                },
+            ),
+            (
                 "lt-schedule",
                 "Schedule",
                 LockType::Schedule {
                     windows: vec![],
-                    lock_end_utc: Some(now + chrono::Duration::days(7)),
+                    lock_end_utc: None,
                 },
             ),
             (
@@ -65,32 +89,34 @@ impl DeadboltRoot {
         ];
 
         let mut root_col = v_flex().w_full().gap_3().child(
-            widgets::segmented_track().children(variants.into_iter().map(|(id, lbl, proto)| {
-                let selected =
-                    std::mem::discriminant(&ed.profile.lock_type) == std::mem::discriminant(&proto);
-                let allowed = curr_lt
-                    .map(|c| UiImmutabilityGuards::can_switch_lock_type(locked, c, &proto))
-                    .unwrap_or(true);
-                let btn = widgets::segmented_button(id, lbl, selected, allowed).when(
-                    allowed && !selected,
-                    |b| {
-                        let proto_c = proto.clone();
-                        b.on_click(cx.listener(move |root, _, window, cx| {
-                            if let Some(ed) = &mut root.editor {
-                                ed.profile.lock_type = proto_c.clone();
-                                let snap = ed.clone();
-                                root.sync_editor_inputs(&snap, window, cx);
-                                cx.notify();
-                            }
-                        }))
-                    },
-                );
-                if !allowed {
-                    btn.tooltip(|w, cx| Tooltip::new(LOCKED_TOOLTIP).build(w, cx))
-                } else {
-                    btn
-                }
-            })),
+            widgets::segmented_track().flex_wrap().children(
+                variants.into_iter().map(|(id, lbl, proto)| {
+                    let selected = std::mem::discriminant(&ed.profile.lock_type)
+                        == std::mem::discriminant(&proto);
+                    let allowed = curr_lt
+                        .map(|c| UiImmutabilityGuards::can_switch_lock_type(locked, c, &proto))
+                        .unwrap_or(true);
+                    let btn = widgets::segmented_button(id, lbl, selected, allowed).when(
+                        allowed && !selected,
+                        |b| {
+                            let proto_c = proto.clone();
+                            b.on_click(cx.listener(move |root, _, window, cx| {
+                                if let Some(ed) = &mut root.editor {
+                                    ed.profile.lock_type = proto_c.clone();
+                                    let snap = ed.clone();
+                                    root.sync_editor_inputs(&snap, window, cx);
+                                    cx.notify();
+                                }
+                            }))
+                        },
+                    );
+                    if !allowed {
+                        btn.tooltip(|w, cx| Tooltip::new(LOCKED_TOOLTIP).build(w, cx))
+                    } else {
+                        btn
+                    }
+                }),
+            ),
         );
 
         match &ed.profile.lock_type {
@@ -171,15 +197,84 @@ impl DeadboltRoot {
                     );
             }
 
-            LockType::UntilDate { lock_end_utc } => {
-                let local_end = lock_end_utc.with_timezone(&Local);
-                root_col = root_col.child(
-                    div()
-                        .font_family(theme::font_mono())
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(format!("Locked until {}", local_end.format("%d/%m/%Y %H:%M"))),
+            LockType::UntilDate { .. } => {
+                let min_utc = existing_block.filter(|_| locked).and_then(|b| {
+                    if let LockType::UntilDate { lock_end_utc } = b.lock_type {
+                        Some(lock_end_utc)
+                    } else {
+                        None
+                    }
+                });
+                let preview = eval_until_preview(
+                    &ed.until_date_str,
+                    &ed.until_time_str,
+                    now,
+                    min_utc,
                 );
+
+                root_col = root_col
+                    .child(self.render_date_time_picker(
+                        DatePickerTarget::EditorUntilDate,
+                        &ed.until_date_str,
+                        &ed.until_time_str,
+                        min_utc,
+                        false,
+                        cx,
+                    ))
+                    .child(
+                        widgets::inset_row().p_3().child(match preview {
+                            Ok((target, rem_secs)) => {
+                                let local_target = target.with_timezone(&Local);
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(widgets::section_label("UNLOCK DEADLINE"))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::font_mono())
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child(
+                                                        local_target
+                                                            .format("%d/%m/%Y %H:%M")
+                                                            .to_string(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .items_end()
+                                            .gap_0p5()
+                                            .child(widgets::section_label("REMAINING"))
+                                            .child(
+                                                div()
+                                                    .font_family(theme::font_mono())
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                                    .text_color(theme::accent())
+                                                    .child(format!(
+                                                        "{} ({})",
+                                                        format_hms(rem_secs),
+                                                        format_duration_human(rem_secs),
+                                                    )),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }
+                            Err(msg) => div()
+                                .text_xs()
+                                .text_color(theme::crimson())
+                                .child(msg)
+                                .into_any_element(),
+                        }),
+                    );
             }
 
             LockType::Schedule {
@@ -187,222 +282,303 @@ impl DeadboltRoot {
                 lock_end_utc,
             } => {
                 let local_offset_mins = Local::now().offset().local_minus_utc() / 60;
-                let sign = if local_offset_mins >= 0 { "+" } else { "-" };
-                let abs_m = local_offset_mins.abs();
-                let local_tz = format!("UTC{sign}{:02}:{:02}", abs_m / 60, abs_m % 60);
-                let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-                let weekdays = [
-                    Weekday::Mon,
-                    Weekday::Tue,
-                    Weekday::Wed,
-                    Weekday::Thu,
-                    Weekday::Fri,
-                    Weekday::Sat,
-                    Weekday::Sun,
-                ];
-                let valid_win =
-                    validate_hhmm(&ed.new_win_start) && validate_hhmm(&ed.new_win_end);
-                let end_label = match lock_end_utc {
-                    Some(end) => {
-                        let local_end = end.with_timezone(&Local);
-                        format!("Ends {}", local_end.format("%Y-%m-%d %H:%M"))
-                    }
-                    None => "Ongoing (no end date)".to_string(),
+                let local_tz = format_utc_offset(local_offset_mins);
+                let grid = WeeklyGridState::from_windows(windows, None, local_offset_mins);
+                let status_summary = grid.next_status_summary(now);
+                let is_active_now = grid.is_active_at(now);
+                let total_mins = grid.total_weekly_minutes();
+                let summary_str = format_weekly_hours(total_mins, windows.len());
+                let status_color = if windows.is_empty() {
+                    theme::amber()
+                } else if is_active_now {
+                    theme::accent()
+                } else {
+                    theme::emerald()
                 };
 
-                root_col = root_col
-                    .child(widgets::section_label(format!("WINDOWS ({local_tz})")))
-                    .children(windows.iter().enumerate().map(|(idx, win)| {
-                        let days_str: Vec<&str> = win
-                            .days
-                            .iter()
-                            .map(|d| match d {
-                                Weekday::Mon => "Mon",
-                                Weekday::Tue => "Tue",
-                                Weekday::Wed => "Wed",
-                                Weekday::Thu => "Thu",
-                                Weekday::Fri => "Fri",
-                                Weekday::Sat => "Sat",
-                                Weekday::Sun => "Sun",
-                            })
-                            .collect();
-                        let tz_tag = if win.utc_offset_mins == 0 {
-                            "UTC"
-                        } else {
-                            "Local"
-                        };
-                        let can_rm = UiImmutabilityGuards::can_remove_schedule_window(locked);
-                        let btn = Button::new(ElementId::Name(format!("rm-win-{idx}").into()))
-                            .ghost()
-                            .xsmall()
-                            .disabled(!can_rm)
-                            .icon(Icon::default().path("icons/x.svg").size(px(12.0)))
-                            .on_click(cx.listener(move |root, _, _, cx| {
-                                if let Some(ed) = &mut root.editor {
-                                    if let LockType::Schedule { windows, .. } =
-                                        &mut ed.profile.lock_type
-                                    {
-                                        if idx < windows.len() {
-                                            windows.remove(idx);
-                                            cx.notify();
-                                        }
-                                    }
-                                }
-                            }));
+                let curr_sched_end = existing_block.and_then(|b| match b.lock_type {
+                    LockType::Schedule { lock_end_utc, .. } => lock_end_utc,
+                    _ => None,
+                });
+                let is_dated = lock_end_utc.is_some();
+                let can_ongoing =
+                    UiImmutabilityGuards::can_set_schedule_end(locked, curr_sched_end, None);
+                let can_dated = UiImmutabilityGuards::can_set_schedule_end(
+                    locked,
+                    curr_sched_end,
+                    Some(default_until_utc),
+                );
+                let day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+                let windows_empty = windows.is_empty();
 
-                        widgets::inset_row().px_3().py_2().child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_family(theme::font_mono())
-                                        .text_xs()
-                                        .text_color(theme::text_primary())
-                                        .child(format!(
-                                            "{}  |  {} - {} ({tz_tag})",
-                                            if days_str.is_empty() {
-                                                "Every day".to_string()
-                                            } else {
-                                                days_str.join(", ")
-                                            },
-                                            win.start_hhmm,
-                                            win.end_hhmm
-                                        )),
-                                )
-                                .child(if !can_rm {
-                                    btn.tooltip(LOCKED_TOOLTIP)
-                                } else {
-                                    btn
-                                }),
-                        )
-                    }))
+                root_col = root_col
                     .child(
                         widgets::inset_row()
                             .p_3()
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .gap_2p5()
-                                    .child(widgets::segmented_track().children(
-                                        day_names.iter().enumerate().map(|(i, dlabel)| {
-                                            widgets::segmented_button(
-                                                ElementId::Name(format!("win-day-{i}").into()),
-                                                *dlabel,
-                                                ed.new_win_days[i],
-                                                true,
-                                            )
-                                            .on_click(cx.listener(move |root, _, _, cx| {
-                                                if let Some(ed) = &mut root.editor {
-                                                    ed.new_win_days[i] = !ed.new_win_days[i];
-                                                    cx.notify();
-                                                }
-                                            }))
-                                        }),
-                                    ))
+                                    .gap_3()
                                     .child(
                                         h_flex()
+                                            .w_full()
                                             .items_center()
+                                            .justify_between()
                                             .gap_2()
                                             .flex_wrap()
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child("Start"),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .flex_wrap()
+                                                    .child(widgets::status_tag(
+                                                        status_summary,
+                                                        status_color,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .font_family(theme::font_mono())
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .child(format!(
+                                                                "{summary_str} · {local_tz}"
+                                                            )),
+                                                    ),
                                             )
                                             .child(
-                                                div().w(px(74.0)).child(
-                                                    Input::new(&self.ed_win_start_input).small(),
-                                                ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child("End"),
-                                            )
-                                            .child(
-                                                div().w(px(74.0)).child(
-                                                    Input::new(&self.ed_win_end_input).small(),
-                                                ),
-                                            )
-                                            .child(
-                                                Button::new("add-sched-window")
+                                                Button::new("ed-open-weekly-grid")
+                                                    .primary()
                                                     .small()
-                                                    .disabled(!valid_win)
-                                                    .label("Add Window")
-                                                    .on_click(cx.listener(move |root, _, _, cx| {
-                                                        if let Some(ed) = &mut root.editor {
-                                                            let days: Vec<Weekday> = weekdays
-                                                                .iter()
-                                                                .zip(ed.new_win_days.iter())
-                                                                .filter_map(|(w, on)| {
-                                                                    on.then_some(*w)
-                                                                })
-                                                                .collect();
-                                                            if let LockType::Schedule {
-                                                                windows,
-                                                                ..
-                                                            } = &mut ed.profile.lock_type
-                                                            {
-                                                                windows.push(ScheduleWindow {
-                                                                    days,
-                                                                    start_hhmm: ed
-                                                                        .new_win_start
-                                                                        .trim()
-                                                                        .to_string(),
-                                                                    end_hhmm: ed
-                                                                        .new_win_end
-                                                                        .trim()
-                                                                        .to_string(),
-                                                                    utc_offset_mins:
-                                                                        local_offset_mins,
-                                                                });
-                                                            }
-                                                            cx.notify();
-                                                        }
+                                                    .icon(
+                                                        Icon::default()
+                                                            .path("icons/calendar.svg")
+                                                            .size(px(13.0)),
+                                                    )
+                                                    .label("Open Weekly Grid")
+                                                    .on_click(cx.listener(|root, _, window, cx| {
+                                                        root.open_schedule_modal(window, cx);
                                                     })),
                                             ),
+                                    )
+                                    // Inline 7x24 mini-heatmap bar
+                                    .child(
+                                        v_flex()
+                                            .id("ed-sched-mini-heatmap")
+                                            .w_full()
+                                            .gap(px(4.0))
+                                            .p_2()
+                                            .rounded(px(6.0))
+                                            .bg(theme::bg_canvas())
+                                            .border_1()
+                                            .border_color(theme::border_hairline())
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(theme::border_subtle()))
+                                            .on_click(cx.listener(|root, _, window, cx| {
+                                                root.open_schedule_modal(window, cx);
+                                            }))
+                                            .children((0..7usize).map(|d| {
+                                                let day_blocks = &grid.days[d];
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .w(px(28.0))
+                                                            .font_family(theme::font_mono())
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme::text_muted())
+                                                            .child(day_names[d]),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .flex_1()
+                                                            .h(px(8.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(theme::bg_card())
+                                                            .overflow_hidden()
+                                                            .children([0.25f32, 0.50, 0.75].into_iter().map(|tick| {
+                                                                div()
+                                                                    .absolute()
+                                                                    .top_0()
+                                                                    .bottom_0()
+                                                                    .left(relative(tick))
+                                                                    .w(px(1.0))
+                                                                    .bg(theme::with_alpha(
+                                                                        theme::border_hairline(),
+                                                                        0.7,
+                                                                    ))
+                                                            }))
+                                                            .when(windows_empty, |track| {
+                                                                track.child(
+                                                                    div()
+                                                                        .size_full()
+                                                                        .bg(theme::with_alpha(
+                                                                            theme::amber(),
+                                                                            0.55,
+                                                                        )),
+                                                                )
+                                                            })
+                                                            .children(day_blocks.iter().map(|b| {
+                                                                let start_f =
+                                                                    f32::from(b.start_min) / 1440.0;
+                                                                let span_f = f32::from(
+                                                                    b.end_min
+                                                                        .saturating_sub(b.start_min),
+                                                                ) / 1440.0;
+                                                                div()
+                                                                    .absolute()
+                                                                    .top_0()
+                                                                    .bottom_0()
+                                                                    .left(relative(start_f))
+                                                                    .w(relative(span_f.max(0.01)))
+                                                                    .bg(if locked {
+                                                                        theme::crimson()
+                                                                    } else {
+                                                                        theme::accent()
+                                                                    })
+                                                            })),
+                                                    )
+                                            })),
+                                    )
+                                    // Window summary chips
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .when(windows.is_empty(), |row| {
+                                                row.child(widgets::status_tag(
+                                                    "24/7 (No windows — active all week when locked)",
+                                                    theme::amber(),
+                                                ))
+                                            })
+                                            .children(windows.iter().map(|win| {
+                                                widgets::status_tag(
+                                                    format_window_chip(win),
+                                                    theme::text_secondary(),
+                                                )
+                                            })),
                                     ),
                             ),
                     )
+                    // Ongoing vs Lock Until Date end-policy toggle
                     .child(
-                        h_flex()
-                            .items_center()
+                        v_flex()
+                            .w_full()
                             .gap_2()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Lock end"),
-                            )
-                            .child(
-                                div()
-                                    .w(px(68.0))
-                                    .child(Input::new(&self.ed_sched_days_input).small()),
-                            )
-                            .child(div().text_xs().text_color(theme::text_muted()).child("days"))
-                            .child(
-                                div()
-                                    .w(px(62.0))
-                                    .child(Input::new(&self.ed_sched_hours_input).small()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child("hours"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::font_mono())
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(end_label),
-                            ),
+                            .child(widgets::section_label("SCHEDULE END POLICY"))
+                            .child({
+                                let ongoing_btn = widgets::segmented_button(
+                                    "sched-end-ongoing",
+                                    "Ongoing (No End Date)",
+                                    !is_dated,
+                                    can_ongoing,
+                                )
+                                .when(can_ongoing && is_dated, |b| {
+                                    b.on_click(cx.listener(|root, _, _, cx| {
+                                        if let Some(ed) = &mut root.editor {
+                                            if let LockType::Schedule { lock_end_utc, .. } =
+                                                &mut ed.profile.lock_type
+                                            {
+                                                *lock_end_utc = None;
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                });
+                                let ongoing_el = if !can_ongoing {
+                                    ongoing_btn
+                                        .tooltip(|w, cx| Tooltip::new(LOCKED_TOOLTIP).build(w, cx))
+                                        .into_any_element()
+                                } else {
+                                    ongoing_btn.into_any_element()
+                                };
+
+                                let dated_btn = widgets::segmented_button(
+                                    "sched-end-until",
+                                    "Lock Until Date",
+                                    is_dated,
+                                    can_dated,
+                                )
+                                .when(can_dated && !is_dated, |b| {
+                                    b.on_click(cx.listener(move |root, _, window, cx| {
+                                        if let Some(ed) = &mut root.editor {
+                                            if let LockType::Schedule { lock_end_utc, .. } =
+                                                &mut ed.profile.lock_type
+                                            {
+                                                *lock_end_utc = Some(default_until_utc);
+                                            }
+                                            let snap = ed.clone();
+                                            root.sync_editor_inputs(&snap, window, cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                });
+                                let dated_el = if !can_dated {
+                                    dated_btn
+                                        .tooltip(|w, cx| Tooltip::new(LOCKED_TOOLTIP).build(w, cx))
+                                        .into_any_element()
+                                } else {
+                                    dated_btn.into_any_element()
+                                };
+
+                                widgets::segmented_track()
+                                    .child(ongoing_el)
+                                    .child(dated_el)
+                            })
+                            .when(is_dated, |col| {
+                                let min_end = existing_block.filter(|_| locked).and_then(|b| {
+                                    if let LockType::Schedule { lock_end_utc, .. } = b.lock_type {
+                                        lock_end_utc
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let preview = eval_until_preview(
+                                    &ed.until_date_str,
+                                    &ed.until_time_str,
+                                    now,
+                                    min_end,
+                                );
+                                col.child(self.render_date_time_picker(
+                                    DatePickerTarget::EditorUntilDate,
+                                    &ed.until_date_str,
+                                    &ed.until_time_str,
+                                    min_end,
+                                    false,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(theme::font_mono())
+                                        .text_xs()
+                                        .text_color(if preview.is_ok() {
+                                            theme::text_secondary()
+                                        } else {
+                                            theme::crimson()
+                                        })
+                                        .child(match preview {
+                                            Ok((t, rem)) => format!(
+                                                "Ends {} · {} ({})",
+                                                t.with_timezone(&Local).format("%d/%m/%Y %H:%M"),
+                                                format_hms(rem),
+                                                format_duration_human(rem),
+                                            ),
+                                            Err(e) => e,
+                                        }),
+                                )
+                            })
+                            .when(!is_dated, |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Ongoing schedule runs indefinitely on its weekly windows until unlocked or disabled."),
+                                )
+                            }),
                     );
             }
 
@@ -609,5 +785,4 @@ impl DeadboltRoot {
 
         root_col.into_any_element()
     }
-
 }

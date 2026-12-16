@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Consumed in Task 5 UI (ui/schedule_modal.rs & ui/blocks/schedule.rs)
-
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
@@ -348,21 +346,28 @@ impl WeeklyGridState {
         if src_day >= 7 {
             return;
         }
+        let prev_selected = self.selected;
         let src_intervals: Vec<(u16, u16)> = self.days[src_day]
             .iter()
             .map(|b| (b.start_min, b.end_min))
             .collect();
+        let mut overwritten_selected = false;
         for &td in target_days {
             if td < 7 && td != src_day {
                 self.days[td].retain(|b| b.locked_base);
                 for &(s, e) in &src_intervals {
                     let _ = self.insert_unlocked_interval(td, s, e);
                 }
-                if self.selected.is_some_and(|(sd, _)| sd == td) {
-                    self.selected = None;
+                if prev_selected.is_some_and(|(sd, _)| sd == td) {
+                    overwritten_selected = true;
                 }
             }
         }
+        self.selected = if overwritten_selected {
+            None
+        } else {
+            prev_selected
+        };
     }
 
     /// Applies a built-in preset while preserving any `locked_base` intervals.
@@ -675,5 +680,27 @@ mod tests {
                 locked_base: true,
             }]
         );
+    }
+
+    #[test]
+    fn copy_day_to_days_preserves_source_selection_and_clears_overwritten_target_selection() {
+        let mut grid = WeeklyGridState::from_windows(&[], None, 0);
+        grid.add_or_merge_hour_range(0, 9, 10);
+        grid.add_or_merge_hour_range(1, 14, 15);
+        // Select block on Mon (src_day = 0)
+        grid.selected = Some((0, 0));
+        grid.copy_day_to_days(0, &[1, 2]);
+        assert_eq!(grid.selected, Some((0, 0)));
+
+        // Select block on Tue (day 1), then overwrite Tue & Wed from Mon -> selection on Tue must clear
+        grid.selected = Some((1, 0));
+        grid.copy_day_to_days(0, &[1, 2]);
+        assert_eq!(grid.selected, None);
+
+        // Select block on Fri (day 4), copy Mon to Tue -> Fri selection stays intact
+        grid.add_or_merge_hour_range(4, 18, 19);
+        grid.selected = Some((4, 0));
+        grid.copy_day_to_days(0, &[1]);
+        assert_eq!(grid.selected, Some((4, 0)));
     }
 }

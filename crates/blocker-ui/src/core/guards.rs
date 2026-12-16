@@ -120,11 +120,6 @@ impl UiImmutabilityGuards {
         }
     }
 
-    pub fn can_remove_schedule_window(locked: bool) -> bool {
-        !locked
-    }
-
-    #[allow(dead_code)] // Consumed in Task 5 UI
     pub fn can_set_until_date(
         locked: bool,
         curr_end: Option<DateTime<Utc>>,
@@ -133,7 +128,6 @@ impl UiImmutabilityGuards {
         !locked || curr_end.is_none_or(|curr| next_end >= curr)
     }
 
-    #[allow(dead_code)] // Consumed in Task 5 UI
     pub fn can_set_schedule_end(
         locked: bool,
         curr_end: Option<DateTime<Utc>>,

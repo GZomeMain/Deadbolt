@@ -4,6 +4,10 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::{div, prelude::FluentBuilder as _, px, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _};
 use shared::schema::{BlockProfile, UnlockMethod};
+use crate::core::actions::{
+    cooldown_display_parts, cooldown_to_secs, format_duration_human, secs_to_cooldown_parts,
+    CooldownUnit, MAX_COOLDOWN_SECS, MIN_COOLDOWN_SECS,
+};
 use crate::core::guards::UiImmutabilityGuards;
 use crate::theme;
 use crate::ui::shell::DeadboltRoot;
@@ -95,6 +99,15 @@ impl DeadboltRoot {
                                 })
                                 .on_click(cx.listener(move |root, _, window, cx| {
                                     if let Some(ed) = &mut root.editor {
+                                        if matches!(proto_c, UnlockMethod::Cooldown { .. })
+                                            && !matches!(
+                                                ed.profile.unlock_method,
+                                                UnlockMethod::Cooldown { .. }
+                                            )
+                                        {
+                                            ed.cooldown_val = 5;
+                                            ed.cooldown_unit = CooldownUnit::Mins;
+                                        }
                                         ed.profile.unlock_method = proto_c.clone();
                                         let snap = ed.clone();
                                         root.sync_editor_inputs(&snap, window, cx);
@@ -206,55 +219,126 @@ impl DeadboltRoot {
 
             UnlockMethod::Cooldown { wait_secs } => {
                 let min_w = match curr_um {
-                    Some(UnlockMethod::Cooldown { wait_secs: old }) if locked => *old,
-                    _ => 10,
+                    Some(UnlockMethod::Cooldown { wait_secs: old }) if locked => {
+                        (*old).max(MIN_COOLDOWN_SECS)
+                    }
+                    _ => MIN_COOLDOWN_SECS,
                 };
-                h_flex()
+                let presets = [
+                    ("30s", 30u64),
+                    ("2m", 120),
+                    ("5m", 300),
+                    ("15m", 900),
+                    ("1h", 3600),
+                    ("6h", 21_600),
+                    ("24h", 86_400),
+                    ("3d", 259_200),
+                    ("7d", 604_800),
+                ];
+
+                v_flex()
                     .w_full()
-                    .items_center()
                     .gap_2p5()
-                    .flex_wrap()
                     .child(
-                        widgets::segmented_track().children(
-                            [("30s", 30u64), ("2m", 120), ("5m", 300), ("15m", 900)]
-                                .into_iter()
-                                .map(|(lbl, secs)| {
-                                    let allowed = secs >= min_w;
-                                    let btn = widgets::segmented_button(
-                                        ElementId::Name(format!("ed-cd-{secs}").into()),
-                                        lbl,
-                                        *wait_secs == secs,
-                                        allowed,
-                                    )
-                                    .when(allowed, |b| {
-                                        b.on_click(cx.listener(move |root, _, window, cx| {
+                        widgets::segmented_track().flex_wrap().children(
+                            presets.into_iter().map(|(lbl, secs)| {
+                                let allowed = secs >= min_w;
+                                let btn = widgets::segmented_button(
+                                    ElementId::Name(format!("ed-cd-{secs}").into()),
+                                    lbl,
+                                    *wait_secs == secs,
+                                    allowed,
+                                )
+                                .when(allowed, |b| {
+                                    b.on_click(cx.listener(move |root, _, window, cx| {
+                                        if let Some(ed) = &mut root.editor {
+                                            let (v, u) = secs_to_cooldown_parts(secs);
+                                            ed.cooldown_val = v;
+                                            ed.cooldown_unit = u;
+                                            ed.profile.unlock_method =
+                                                UnlockMethod::Cooldown { wait_secs: secs };
+                                            let snap = ed.clone();
+                                            root.sync_editor_inputs(&snap, window, cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                });
+                                if !allowed {
+                                    btn.tooltip(|w, cx| Tooltip::new(LOCKED_TOOLTIP).build(w, cx))
+                                } else {
+                                    btn
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Wait"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(76.0))
+                                    .child(Input::new(&self.ed_cooldown_val_input).small()),
+                            )
+                            .child(
+                                widgets::segmented_track().children(
+                                    [
+                                        CooldownUnit::Secs,
+                                        CooldownUnit::Mins,
+                                        CooldownUnit::Hours,
+                                        CooldownUnit::Days,
+                                    ]
+                                    .into_iter()
+                                    .map(|unit| {
+                                        let selected = ed.cooldown_unit == unit;
+                                        widgets::segmented_button(
+                                            ElementId::Name(
+                                                format!("ed-cd-unit-{}", unit.label()).into(),
+                                            ),
+                                            unit.label(),
+                                            selected,
+                                            true,
+                                        )
+                                        .on_click(cx.listener(move |root, _, window, cx| {
                                             if let Some(ed) = &mut root.editor {
-                                                ed.profile.unlock_method =
-                                                    UnlockMethod::Cooldown { wait_secs: secs };
+                                                let cand = cooldown_to_secs(
+                                                    ed.cooldown_val.max(1),
+                                                    unit,
+                                                )
+                                                .clamp(min_w, MAX_COOLDOWN_SECS);
+                                                let (disp_v, disp_u) =
+                                                    cooldown_display_parts(cand, unit);
+                                                ed.cooldown_unit = disp_u;
+                                                ed.cooldown_val = disp_v;
+                                                ed.profile.unlock_method = UnlockMethod::Cooldown {
+                                                    wait_secs: cooldown_to_secs(disp_v, disp_u),
+                                                };
                                                 let snap = ed.clone();
                                                 root.sync_editor_inputs(&snap, window, cx);
                                                 cx.notify();
                                             }
                                         }))
-                                    });
-                                    if !allowed {
-                                        btn.tooltip(|w, cx| Tooltip::new(LOCKED_TOOLTIP).build(w, cx))
-                                    } else {
-                                        btn
-                                    }
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child("Custom (sec)"),
-                    )
-                    .child(
-                        div()
-                            .w(px(80.0))
-                            .child(Input::new(&self.ed_cooldown_secs_input).small()),
+                                    }),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::font_mono())
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "= {} (max 30d)",
+                                        format_duration_human(*wait_secs)
+                                    )),
+                            ),
                     )
                     .into_any_element()
             }

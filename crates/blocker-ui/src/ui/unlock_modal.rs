@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use shared::protocol::UnlockChallengeInfo;
 
-use crate::core::actions::{format_hms, BlockEditorState, UnlockModalState};
+use crate::core::actions::{format_duration_human, format_hms, BlockEditorState, UnlockModalState};
 use crate::core::guards::{RandomTextInputGuard, TextGuardEvent};
 use crate::core::ipc_client::IpcCommand;
 use crate::theme;
@@ -697,20 +697,42 @@ impl DeadboltRoot {
                             ),
                     )
                     .child(
-                        div()
-                            .font_family(theme::font_mono())
-                            .text_size(px(26.0))
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(if ready {
-                                theme::emerald()
-                            } else {
-                                theme::amber()
-                            })
-                            .child(if ready {
-                                "Ready to unlock".to_string()
-                            } else {
-                                format_hms(remaining_secs)
-                            }),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_family(theme::font_mono())
+                                    .text_size(px(26.0))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(if ready {
+                                        theme::emerald()
+                                    } else {
+                                        theme::amber()
+                                    })
+                                    .child(if ready {
+                                        "Ready to unlock".to_string()
+                                    } else {
+                                        format_hms(remaining_secs)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::font_mono())
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(if ready {
+                                        format!(
+                                            "{} cooldown complete",
+                                            format_duration_human(wait_secs)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} left of {} total wait",
+                                            format_duration_human(remaining_secs),
+                                            format_duration_human(wait_secs)
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         Progress::new("unlock-cooldown-progress")
