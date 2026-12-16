@@ -290,8 +290,11 @@ impl LockClockTracker {
                         }
                     }
                 }
+                LockType::UntilDate { .. } => {
+                    // Temporary compatibility until Task 2 implements UntilDate expiry in clock.rs
+                }
                 LockType::Schedule { lock_end_utc, .. } => {
-                    if self.trusted_utc >= *lock_end_utc {
+                    if lock_end_utc.is_some_and(|end| self.trusted_utc >= end) {
                         // Schedule term finished
                         if prev_effective.locked {
                             lock_expired = true;
@@ -448,6 +451,7 @@ mod tests {
             last_sntp_verified_utc: None,
             wall_clock_tampered: false,
             fail_closed_tamper: false,
+            active_cooldowns: std::collections::BTreeMap::new(),
         }
     }
 
@@ -551,6 +555,7 @@ mod tests {
             last_sntp_verified_utc: None,
             wall_clock_tampered: false,
             fail_closed_tamper: false,
+            active_cooldowns: std::collections::BTreeMap::new(),
         };
 
         // 5s elapse with NO matching activity -> used_today_secs stays 0
@@ -628,6 +633,7 @@ mod tests {
             last_sntp_verified_utc: None,
             wall_clock_tampered: false,
             fail_closed_tamper: false,
+            active_cooldowns: std::collections::BTreeMap::new(),
         };
 
         // Initially in Work phase -> actively blocking

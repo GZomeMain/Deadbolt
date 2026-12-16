@@ -106,6 +106,7 @@ impl BlockProfileSummary {
 
         let lock_type = match &profile.lock_type {
             LockType::Timer { .. } => LockKind::Timer,
+            LockType::UntilDate { .. } => LockKind::Timer, // Temporary compatibility until Task 2 adds LockKind::UntilDate
             LockType::Schedule { .. } => LockKind::Schedule,
             LockType::Allowance {
                 daily_budget_secs,

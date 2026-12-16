@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -202,25 +202,91 @@ pub struct ScheduleWindow {
     pub utc_offset_mins: i32,
 }
 
-fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
-    NaiveTime::parse_from_str(raw.trim(), "%H:%M").ok()
+/// Parses `"HH:MM"` (`"00:00"`..`"23:59"`) into minutes `0..=1439`, plus `"24:00"` into `1440` (end of day).
+pub fn parse_schedule_hhmm(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed == "24:00" {
+        return Some(1440);
+    }
+    NaiveTime::parse_from_str(trimmed, "%H:%M")
+        .ok()
+        .map(|t| t.hour() * 60 + t.minute())
+}
+
+const WEEKDAYS_MON_FIRST: [Weekday; 7] = [
+    Weekday::Mon,
+    Weekday::Tue,
+    Weekday::Wed,
+    Weekday::Thu,
+    Weekday::Fri,
+    Weekday::Sat,
+    Weekday::Sun,
+];
+
+/// Computes canonical UTC weekly coverage across 7×1440 = 10,080 minutes (`Mon 00:00`..`Sun 23:59`).
+/// Empty `windows` means always-on (all `true`). Each local `(weekday, minute)` covered by any
+/// window is shifted by `-utc_offset_mins` modulo `10_080` into canonical UTC space.
+pub fn schedule_coverage_bitset(windows: &[ScheduleWindow]) -> [bool; 10_080] {
+    if windows.is_empty() {
+        return [true; 10_080];
+    }
+
+    let mut covered = [false; 10_080];
+    for w in windows {
+        let Some(start) = parse_schedule_hhmm(&w.start_hhmm) else {
+            continue;
+        };
+        let Some(end) = parse_schedule_hhmm(&w.end_hhmm) else {
+            continue;
+        };
+        if start >= 1440 {
+            continue;
+        }
+
+        for (day_idx, &weekday) in WEEKDAYS_MON_FIRST.iter().enumerate() {
+            if !w.days.is_empty() && !w.days.contains(&weekday) {
+                continue;
+            }
+            let day_base = (day_idx as i64) * 1440;
+            let mark_range = |covered: &mut [bool; 10_080], base: i64, from: u32, to: u32| {
+                for m in from..to {
+                    let utc_min = (base + i64::from(m) - i64::from(w.utc_offset_mins))
+                        .rem_euclid(10_080) as usize;
+                    covered[utc_min] = true;
+                }
+            };
+
+            if start == end {
+                mark_range(&mut covered, day_base, 0, 1440);
+            } else if start < end {
+                mark_range(&mut covered, day_base, start, end);
+            } else {
+                // Overnight: today's start..24:00 plus next day's 00:00..end
+                mark_range(&mut covered, day_base, start, 1440);
+                let next_day_base = (((day_idx + 1) % 7) as i64) * 1440;
+                mark_range(&mut covered, next_day_base, 0, end);
+            }
+        }
+    }
+    covered
 }
 
 impl ScheduleWindow {
     /// Evaluates whether `now_utc` falls inside this scheduled time window
     /// (shifted by `utc_offset_mins` when evaluating local-time windows).
-    /// Supports both same-day windows (`09:00`..`17:00`) and overnight windows (`22:00`..`06:00`).
+    /// Supports same-day windows (`09:00`..`17:00`, `22:00`..`24:00`) and overnight windows (`22:00`..`06:00`).
     pub fn matches(&self, now_utc: DateTime<Utc>) -> bool {
-        let Some(start) = parse_hhmm(&self.start_hhmm) else {
+        let Some(start) = parse_schedule_hhmm(&self.start_hhmm) else {
             return false;
         };
-        let Some(end) = parse_hhmm(&self.end_hhmm) else {
+        let Some(end) = parse_schedule_hhmm(&self.end_hhmm) else {
             return false;
         };
+        if start >= 1440 {
+            return false;
+        }
         let local_dt = now_utc + chrono::Duration::minutes(self.utc_offset_mins as i64);
-        let now_time =
-            NaiveTime::from_hms_opt(local_dt.hour(), local_dt.minute(), local_dt.second())
-                .unwrap_or(NaiveTime::MIN);
+        let now_mins = local_dt.hour() * 60 + local_dt.minute();
         let today = local_dt.weekday();
 
         if start == end {
@@ -229,14 +295,14 @@ impl ScheduleWindow {
 
         if start < end {
             let day_ok = self.days.is_empty() || self.days.contains(&today);
-            day_ok && now_time >= start && now_time < end
+            day_ok && now_mins >= start && now_mins < end
         } else {
             // Overnight window: either today's start..24:00 or yesterday's 00:00..end
             let yesterday = today.pred();
             let matches_today =
-                (self.days.is_empty() || self.days.contains(&today)) && now_time >= start;
+                (self.days.is_empty() || self.days.contains(&today)) && now_mins >= start;
             let matches_yesterday =
-                (self.days.is_empty() || self.days.contains(&yesterday)) && now_time < end;
+                (self.days.is_empty() || self.days.contains(&yesterday)) && now_mins < end;
             matches_today || matches_yesterday
         }
     }
@@ -317,10 +383,14 @@ pub enum LockType {
     Timer {
         remaining_monotonic_secs: u64,
     },
+    UntilDate {
+        lock_end_utc: DateTime<Utc>,
+    },
     Schedule {
         #[serde(default)]
         windows: Vec<ScheduleWindow>,
-        lock_end_utc: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock_end_utc: Option<DateTime<Utc>>,
     },
     Allowance {
         daily_budget_secs: u64,
@@ -375,7 +445,10 @@ impl BlockProfile {
             LockType::Timer {
                 remaining_monotonic_secs,
             } => *remaining_monotonic_secs > 0,
-            LockType::Schedule { lock_end_utc, .. } => now_utc < *lock_end_utc,
+            LockType::UntilDate { lock_end_utc } => now_utc < *lock_end_utc,
+            LockType::Schedule { lock_end_utc, .. } => {
+                lock_end_utc.is_none_or(|end| now_utc < end)
+            }
             LockType::Allowance { .. } => true,
             LockType::Routine {
                 remaining_cycles,
@@ -394,11 +467,12 @@ impl BlockProfile {
             LockType::Timer {
                 remaining_monotonic_secs,
             } => *remaining_monotonic_secs > 0,
+            LockType::UntilDate { lock_end_utc } => now_utc < *lock_end_utc,
             LockType::Schedule {
                 windows,
                 lock_end_utc,
             } => {
-                now_utc < *lock_end_utc
+                lock_end_utc.is_none_or(|end| now_utc < end)
                     && (windows.is_empty() || windows.iter().any(|w| w.matches(now_utc)))
             }
             LockType::Allowance {
@@ -424,8 +498,11 @@ impl BlockProfile {
             LockType::Timer {
                 remaining_monotonic_secs,
             } => *remaining_monotonic_secs,
-            LockType::Schedule { lock_end_utc, .. } => {
+            LockType::UntilDate { lock_end_utc } => {
                 (*lock_end_utc - now_utc).num_seconds().max(0) as u64
+            }
+            LockType::Schedule { lock_end_utc, .. } => {
+                lock_end_utc.map_or(0, |end| (end - now_utc).num_seconds().max(0) as u64)
             }
             LockType::Allowance {
                 daily_budget_secs,
@@ -456,7 +533,9 @@ impl BlockProfile {
                 *in_break = false;
                 *phase_remaining_secs = 0;
             }
-            LockType::Schedule { .. } | LockType::Allowance { .. } => {}
+            LockType::UntilDate { .. }
+            | LockType::Schedule { .. }
+            | LockType::Allowance { .. } => {}
         }
     }
 }
@@ -797,7 +876,8 @@ impl EffectiveRule {
             active
                 .iter()
                 .filter_map(|b| match &b.lock_type {
-                    LockType::Schedule { lock_end_utc, .. } => Some(*lock_end_utc),
+                    LockType::UntilDate { lock_end_utc } => Some(*lock_end_utc),
+                    LockType::Schedule { lock_end_utc, .. } => *lock_end_utc,
                     LockType::Timer {
                         remaining_monotonic_secs,
                     } => chrono::TimeDelta::try_seconds(
@@ -836,6 +916,8 @@ pub struct PersistedState {
     pub wall_clock_tampered: bool,
     #[serde(default)]
     pub fail_closed_tamper: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_cooldowns: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1029,6 +1111,19 @@ fn validate_lock_type_transition(
             Ok(())
         }
         (
+            LockType::UntilDate {
+                lock_end_utc: old_end,
+            },
+            LockType::UntilDate {
+                lock_end_utc: new_end,
+            },
+        ) => {
+            if *new_end < *old_end {
+                return Err(TransitionError::ShortenedUtcExpiry);
+            }
+            Ok(())
+        }
+        (
             LockType::Schedule {
                 windows: old_w,
                 lock_end_utc: old_end,
@@ -1038,16 +1133,16 @@ fn validate_lock_type_transition(
                 lock_end_utc: new_end,
             },
         ) => {
-            if *new_end < *old_end {
-                return Err(TransitionError::ShortenedUtcExpiry);
-            }
-            // Existing windows must remain intact (new windows may be added unless old was empty/always-on)
-            for ow in old_w {
-                if !new_w.contains(ow) {
-                    return Err(TransitionError::RelaxedScheduleWindows);
+            match (*old_end, *new_end) {
+                (None, Some(_)) => return Err(TransitionError::ShortenedUtcExpiry),
+                (Some(old_t), Some(new_t)) if new_t < old_t => {
+                    return Err(TransitionError::ShortenedUtcExpiry);
                 }
+                _ => {}
             }
-            if old_w.is_empty() && !new_w.is_empty() {
+            let old_cov = schedule_coverage_bitset(old_w);
+            let new_cov = schedule_coverage_bitset(new_w);
+            if old_cov.iter().zip(new_cov.iter()).any(|(&o, &n)| o && !n) {
                 return Err(TransitionError::RelaxedScheduleWindows);
             }
             Ok(())
@@ -1415,6 +1510,7 @@ impl<P: DataProtector> StateStore<P> {
                 last_sntp_verified_utc: legacy.state.last_sntp_verified_utc,
                 wall_clock_tampered: legacy.state.wall_clock_tampered,
                 fail_closed_tamper: legacy.state.fail_closed_tamper,
+                active_cooldowns: BTreeMap::new(),
             });
         }
 
@@ -1712,7 +1808,7 @@ mod tests {
             rule: BlockRule::default(),
             lock_type: LockType::Schedule {
                 windows: vec![win],
-                lock_end_utc: Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap(),
+                lock_end_utc: Some(Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap()),
             },
             unlock_method: UnlockMethod::Unbreakable,
         };
@@ -1733,6 +1829,7 @@ mod tests {
             last_sntp_verified_utc: None,
             wall_clock_tampered: false,
             fail_closed_tamper: false,
+            active_cooldowns: BTreeMap::new(),
         };
         store.save(&state).unwrap();
         assert!(matches!(store.load(), StateLoadOutcome::Loaded(_)));
@@ -1879,6 +1976,315 @@ mod tests {
                 assert!(loaded.blocks[0].rule.websites.is_none());
             }
             other => panic!("expected pre-update v2 state.json to load cleanly, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn until_date_locks_blocks_and_prevents_shortening() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let mut block = sample_block();
+        block.lock_type = LockType::UntilDate { lock_end_utc: end };
+
+        assert!(block.is_locked_at(now));
+        assert!(block.is_actively_blocking(now));
+        assert_eq!(block.display_remaining_secs(now), 4 * 86_400);
+        assert!(!block.is_locked_at(end));
+        assert!(!block.is_actively_blocking(end));
+        assert_eq!(block.display_remaining_secs(end + Duration::seconds(10)), 0);
+
+        let eff = EffectiveRule::compute_union(&[block.clone()], now, false);
+        assert!(eff.locked);
+        assert_eq!(eff.locked_until_utc, Some(end));
+        assert_eq!(eff.remaining_monotonic_secs, 4 * 86_400);
+
+        // Shortening lock_end_utc is rejected
+        let mut earlier = block.clone();
+        earlier.lock_type = LockType::UntilDate {
+            lock_end_utc: end - Duration::hours(1),
+        };
+        assert!(matches!(
+            validate_rule_transition(Some(&block), &earlier, now),
+            Err(TransitionError::ShortenedUtcExpiry)
+        ));
+
+        // Extending lock_end_utc is allowed
+        let mut later = block.clone();
+        later.lock_type = LockType::UntilDate {
+            lock_end_utc: end + Duration::days(1),
+        };
+        assert!(validate_rule_transition(Some(&block), &later, now).is_ok());
+
+        // Disabling while locked is rejected
+        let mut disabled = block.clone();
+        disabled.enabled = false;
+        assert!(matches!(
+            validate_rule_transition(Some(&block), &disabled, now),
+            Err(TransitionError::AttemptedDeleteOrDisable)
+        ));
+
+        block.mark_unlocked();
+        assert!(!block.enabled);
+        assert!(!block.is_locked_at(now));
+    }
+
+    #[test]
+    fn ongoing_schedule_and_legacy_schedule_deserialization() {
+        let mon_10am = Utc.with_ymd_and_hms(2026, 12, 7, 10, 0, 0).unwrap();
+        let mon_18pm = Utc.with_ymd_and_hms(2026, 12, 7, 18, 0, 0).unwrap();
+        let far_future = Utc.with_ymd_and_hms(2036, 12, 7, 10, 0, 0).unwrap();
+
+        let win = ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "09:00".into(),
+            end_hhmm: "17:00".into(),
+            utc_offset_mins: 0,
+        };
+        let mut ongoing = BlockProfile {
+            id: "ongoing-sched".into(),
+            name: "Ongoing Schedule".into(),
+            enabled: true,
+            rule: BlockRule::default(),
+            lock_type: LockType::Schedule {
+                windows: vec![win.clone()],
+                lock_end_utc: None,
+            },
+            unlock_method: UnlockMethod::Unbreakable,
+        };
+
+        assert!(ongoing.is_locked_at(mon_10am));
+        assert!(ongoing.is_locked_at(mon_18pm));
+        assert!(ongoing.is_locked_at(far_future));
+        assert!(ongoing.is_actively_blocking(mon_10am));
+        assert!(!ongoing.is_actively_blocking(mon_18pm));
+        assert_eq!(ongoing.display_remaining_secs(mon_10am), 0);
+
+        let eff = EffectiveRule::compute_union(&[ongoing.clone()], mon_10am, false);
+        assert!(eff.locked);
+        assert_eq!(eff.locked_until_utc, None);
+
+        // Legacy schedule JSON with lock_end_utc deserializes into Some(...)
+        let legacy_json = r#"{"type":"schedule","windows":[{"days":["Mon"],"start_hhmm":"09:00","end_hhmm":"17:00"}],"lock_end_utc":"2026-12-20T00:00:00Z"}"#;
+        let parsed_legacy: LockType = serde_json::from_str(legacy_json).unwrap();
+        let expected_end = Utc.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap();
+        assert_eq!(
+            parsed_legacy,
+            LockType::Schedule {
+                windows: vec![win.clone()],
+                lock_end_utc: Some(expected_end),
+            }
+        );
+
+        // Ongoing schedule omits lock_end_utc on serialization and deserializes back to None
+        let ongoing_json = serde_json::to_string(&ongoing.lock_type).unwrap();
+        assert!(!ongoing_json.contains("lock_end_utc"));
+        let parsed_ongoing: LockType = serde_json::from_str(&ongoing_json).unwrap();
+        assert_eq!(parsed_ongoing, ongoing.lock_type);
+
+        // None -> Some rejected when locked; Some -> None allowed
+        let mut bounded = ongoing.clone();
+        bounded.lock_type = LockType::Schedule {
+            windows: vec![win],
+            lock_end_utc: Some(expected_end),
+        };
+        assert!(matches!(
+            validate_rule_transition(Some(&ongoing), &bounded, mon_10am),
+            Err(TransitionError::ShortenedUtcExpiry)
+        ));
+        assert!(validate_rule_transition(Some(&bounded), &ongoing, mon_10am).is_ok());
+
+        ongoing.mark_unlocked();
+        assert!(!ongoing.is_locked_at(mon_10am));
+    }
+
+    #[test]
+    fn schedule_24_00_and_semantic_coverage_immutability() {
+        assert_eq!(parse_schedule_hhmm("00:00"), Some(0));
+        assert_eq!(parse_schedule_hhmm("09:30"), Some(570));
+        assert_eq!(parse_schedule_hhmm("23:59"), Some(1439));
+        assert_eq!(parse_schedule_hhmm("24:00"), Some(1440));
+        assert_eq!(parse_schedule_hhmm(" 24:00 "), Some(1440));
+        assert_eq!(parse_schedule_hhmm("24:01"), None);
+        assert_eq!(parse_schedule_hhmm("invalid"), None);
+
+        let late = ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "22:00".into(),
+            end_hhmm: "24:00".into(),
+            utc_offset_mins: 0,
+        };
+        let mon_2159 = Utc.with_ymd_and_hms(2026, 12, 7, 21, 59, 0).unwrap();
+        let mon_2330 = Utc.with_ymd_and_hms(2026, 12, 7, 23, 30, 0).unwrap();
+        let mon_2359 = Utc.with_ymd_and_hms(2026, 12, 7, 23, 59, 59).unwrap();
+        let tue_0005 = Utc.with_ymd_and_hms(2026, 12, 8, 0, 5, 0).unwrap();
+        assert!(!late.matches(mon_2159));
+        assert!(late.matches(mon_2330));
+        assert!(late.matches(mon_2359));
+        assert!(!late.matches(tue_0005));
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 7, 10, 0, 0).unwrap();
+        let make_sched = |windows: Vec<ScheduleWindow>| BlockProfile {
+            id: "sched".into(),
+            name: "Sched".into(),
+            enabled: true,
+            rule: BlockRule::default(),
+            lock_type: LockType::Schedule {
+                windows,
+                lock_end_utc: None,
+            },
+            unlock_method: UnlockMethod::Unbreakable,
+        };
+
+        // Merging adjacent windows 09:00-12:00 + 12:00-15:00 into 09:00-15:00 passes
+        let split = make_sched(vec![
+            ScheduleWindow {
+                days: vec![Weekday::Mon],
+                start_hhmm: "09:00".into(),
+                end_hhmm: "12:00".into(),
+                utc_offset_mins: 0,
+            },
+            ScheduleWindow {
+                days: vec![Weekday::Mon],
+                start_hhmm: "12:00".into(),
+                end_hhmm: "15:00".into(),
+                utc_offset_mins: 0,
+            },
+        ]);
+        let merged = make_sched(vec![ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "09:00".into(),
+            end_hhmm: "15:00".into(),
+            utc_offset_mins: 0,
+        }]);
+        assert!(validate_rule_transition(Some(&split), &merged, now).is_ok());
+
+        // Expanding [Mon] to [Mon, Tue] passes
+        let expanded = make_sched(vec![ScheduleWindow {
+            days: vec![Weekday::Mon, Weekday::Tue],
+            start_hhmm: "09:00".into(),
+            end_hhmm: "15:00".into(),
+            utc_offset_mins: 0,
+        }]);
+        assert!(validate_rule_transition(Some(&merged), &expanded, now).is_ok());
+
+        // Shrinking 09:00-15:00 to 09:00-14:00 fails
+        let shrunk = make_sched(vec![ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "09:00".into(),
+            end_hhmm: "14:00".into(),
+            utc_offset_mins: 0,
+        }]);
+        assert!(matches!(
+            validate_rule_transition(Some(&merged), &shrunk, now),
+            Err(TransitionError::RelaxedScheduleWindows)
+        ));
+
+        // Always-on (empty windows) cannot shrink to partial schedule, but can rewrite to full 7x24h
+        let always_on = make_sched(vec![]);
+        assert!(matches!(
+            validate_rule_transition(Some(&always_on), &expanded, now),
+            Err(TransitionError::RelaxedScheduleWindows)
+        ));
+        let explicit_full = make_sched(vec![ScheduleWindow {
+            days: vec![],
+            start_hhmm: "00:00".into(),
+            end_hhmm: "24:00".into(),
+            utc_offset_mins: 0,
+        }]);
+        assert!(validate_rule_transition(Some(&always_on), &explicit_full, now).is_ok());
+
+        // Equivalent overnight split (Mon 22:00-06:00 == Mon 22:00-24:00 + Tue 00:00-06:00)
+        let overnight = make_sched(vec![ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "22:00".into(),
+            end_hhmm: "06:00".into(),
+            utc_offset_mins: 0,
+        }]);
+        let overnight_split = make_sched(vec![
+            ScheduleWindow {
+                days: vec![Weekday::Mon],
+                start_hhmm: "22:00".into(),
+                end_hhmm: "24:00".into(),
+                utc_offset_mins: 0,
+            },
+            ScheduleWindow {
+                days: vec![Weekday::Tue],
+                start_hhmm: "00:00".into(),
+                end_hhmm: "06:00".into(),
+                utc_offset_mins: 0,
+            },
+        ]);
+        assert!(validate_rule_transition(Some(&overnight), &overnight_split, now).is_ok());
+        assert!(validate_rule_transition(Some(&overnight_split), &overnight, now).is_ok());
+
+        // Timezone-offset equivalence across Sun/Mon boundary (+05:30 Mon 01:00-02:00 == UTC Sun 19:30-20:30)
+        let ist_early_mon = make_sched(vec![ScheduleWindow {
+            days: vec![Weekday::Mon],
+            start_hhmm: "01:00".into(),
+            end_hhmm: "02:00".into(),
+            utc_offset_mins: 330,
+        }]);
+        let utc_late_sun = make_sched(vec![ScheduleWindow {
+            days: vec![Weekday::Sun],
+            start_hhmm: "19:30".into(),
+            end_hhmm: "20:30".into(),
+            utc_offset_mins: 0,
+        }]);
+        assert!(validate_rule_transition(Some(&ist_early_mon), &utc_late_sun, now).is_ok());
+        assert!(validate_rule_transition(Some(&utc_late_sun), &ist_early_mon, now).is_ok());
+
+        // Verify bitset matches ScheduleWindow::matches across all 10,080 minutes of a week
+        let complex_windows = vec![
+            ScheduleWindow {
+                days: vec![Weekday::Mon],
+                start_hhmm: "01:00".into(),
+                end_hhmm: "02:00".into(),
+                utc_offset_mins: 330,
+            },
+            ScheduleWindow {
+                days: vec![Weekday::Fri],
+                start_hhmm: "22:00".into(),
+                end_hhmm: "24:00".into(),
+                utc_offset_mins: -300,
+            },
+        ];
+        let cov = schedule_coverage_bitset(&complex_windows);
+        let mon_0000_utc = Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap();
+        for (m, &cov_m) in cov.iter().enumerate() {
+            let ts = mon_0000_utc + Duration::minutes(m as i64);
+            let matched = complex_windows.iter().any(|w| w.matches(ts));
+            assert_eq!(cov_m, matched, "mismatch at week minute {m} ({ts})");
+        }
+    }
+
+    #[test]
+    fn persisted_state_active_cooldowns_hmac_roundtrip_is_deterministic() {
+        let dir = std::env::temp_dir().join(format!("deadbolt_cooldown_hmac_{}", rand::random::<u64>()));
+        let store = StateStore::new(dir.join("state.json"), dir.join("state.key.dpapi"), MockProtector);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let mut active_cooldowns = BTreeMap::new();
+        active_cooldowns.insert("block-z".into(), t0 + Duration::minutes(5));
+        active_cooldowns.insert("block-a".into(), t0 + Duration::minutes(10));
+        active_cooldowns.insert("block-m".into(), t0 + Duration::minutes(15));
+
+        let state = PersistedState {
+            rules_version: 2,
+            blocks: vec![sample_block()],
+            last_checkpoint_utc: t0,
+            last_checkpoint_monotonic_ms: 1000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+            active_cooldowns: active_cooldowns.clone(),
+        };
+        store.save(&state).unwrap();
+        match store.load() {
+            StateLoadOutcome::Loaded(loaded) => {
+                assert_eq!(loaded.active_cooldowns, active_cooldowns);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&dir);
