@@ -14,7 +14,7 @@ use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, WindowVisibility,
+    Window, WindowControlArea, WindowVisibility,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shared::protocol::{ActivityLogEntry, ServiceStatus};
@@ -1917,222 +1917,233 @@ impl DeadboltRoot {
             (NavView::Browsers, "Browsers", "icons/globe.svg"),
         ];
 
-        TitleBar::new()
+        h_flex()
+            .w_full()
             .h(px(48.0))
             .bg(theme::bg_canvas())
             .border_b_1()
             .border_color(theme::border_hairline())
+            .pl_3()
+            .items_center()
             .child(
                 h_flex()
-                    .w_full()
-                    .h_full()
                     .items_center()
-                    .justify_between()
-                    .pr_3()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .when(compact, |el| el.gap_2())
-                            .when(!compact, |el| el.gap_5())
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .pl_1()
-                                    .child(
-                                        svg()
-                                            .path("icons/deadbolt-mark.svg")
-                                            .size(px(20.0))
-                                            .flex_shrink_0(),
-                                    )
-                                    .when(!compact, |el| {
-                                        el.child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                                .text_color(theme::text_primary())
-                                                .child("DEADBOLT"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .h(px(32.0))
-                                    .p(px(2.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme::bg_card())
-                                    .border_1()
-                                    .border_color(theme::border_hairline())
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top(px(2.0))
-                                            .left(px(2.0 + curr_x))
-                                            .w(px(tab_width))
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme::bg_control())
-                                            .border_1()
-                                            .border_color(theme::border_subtle())
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .bottom(px(0.0))
-                                                    .left(px(16.0))
-                                                    .right(px(16.0))
-                                                    .h(px(2.0))
-                                                    .rounded_full()
-                                                    .bg(theme::accent()),
-                                            )
-                                            .with_animation(
-                                                anim_id,
-                                                Animation::new(Duration::from_millis(180))
-                                                    .with_easing(|t| {
-                                                        cubic_bezier(0.2, 0.0, 0.0, 1.0)(t)
-                                                    }),
-                                                move |this, delta| {
-                                                    let x = 2.0 + prev_x + (curr_x - prev_x) * delta;
-                                                    this.left(px(x))
-                                                },
-                                            ),
-                                    )
-                                    .children(nav_items.into_iter().map(|(view, label, icon_path)| {
-                                        let active = self.active_view == view;
-                                        let fg = if active {
-                                            theme::text_primary()
-                                        } else {
-                                            theme::text_secondary()
-                                        };
-                                        div()
-                                            .id(ElementId::Name(format!("nav-{label}").into()))
-                                            .relative()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(6.0))
-                                            .w(px(tab_width))
-                                            .h(px(26.0))
-                                            .mr(px(if view == NavView::Browsers {
-                                                0.0
-                                            } else {
-                                                tab_gap
-                                            }))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                if !active {
-                                                    s.text_color(theme::text_primary())
-                                                } else {
-                                                    s
-                                                }
-                                            })
-                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                window.prevent_default();
-                                            })
-                                            .on_click(cx.listener(move |root, _, _, cx| {
-                                                root.switch_view(view, cx);
-                                            }))
-                                            .child(
-                                                Icon::default()
-                                                    .path(icon_path)
-                                                    .size(px(14.0))
-                                                    .text_color(if active {
-                                                        theme::accent()
-                                                    } else {
-                                                        fg
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(if active {
-                                                        gpui_kit::FontWeight::SEMIBOLD
-                                                    } else {
-                                                        gpui_kit::FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(fg)
-                                                    .child(label),
-                                            )
-                                    })),
-                            ),
-                    )
+                    .when(compact, |el| el.gap_2())
+                    .when(!compact, |el| el.gap_5())
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
+                            .pl_1()
+                            .h(px(48.0))
+                            .window_control_area(WindowControlArea::Drag)
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px_2p5()
+                                svg()
+                                    .path("icons/deadbolt-mark.svg")
+                                    .size(px(20.0))
+                                    .flex_shrink_0(),
+                            )
+                            .when(!compact, |el| {
+                                el.child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                        .text_color(theme::text_primary())
+                                        .child("DEADBOLT"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .h(px(32.0))
+                            .p(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default();
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .left(px(2.0 + curr_x))
+                                    .w(px(tab_width))
                                     .h(px(26.0))
-                                    .rounded_full()
-                                    .bg(theme::bg_card())
+                                    .rounded(px(6.0))
+                                    .bg(theme::bg_control())
                                     .border_1()
-                                    .border_color(theme::border_hairline())
-                                    .child({
-                                        let dot = div().size(px(7.0)).rounded_full().bg(status_color);
-                                        if status_pulse {
-                                            dot.with_animation(
-                                                "status-pill-pulse",
-                                                Animation::new(Duration::from_millis(2000))
-                                                    .repeat()
-                                                    .with_max_fps(12.0)
-                                                    .with_easing(pulsating_between(0.45, 1.0)),
-                                                move |this, delta| this.opacity(delta),
-                                            )
-                                            .into_any_element()
+                                    .border_color(theme::border_subtle())
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(0.0))
+                                            .left(px(16.0))
+                                            .right(px(16.0))
+                                            .h(px(2.0))
+                                            .rounded_full()
+                                            .bg(theme::accent()),
+                                    )
+                                    .with_animation(
+                                        anim_id,
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(|t| {
+                                                cubic_bezier(0.2, 0.0, 0.0, 1.0)(t)
+                                            }),
+                                        move |this, delta| {
+                                            let x = 2.0 + prev_x + (curr_x - prev_x) * delta;
+                                            this.left(px(x))
+                                        },
+                                    ),
+                            )
+                            .children(nav_items.into_iter().map(|(view, label, icon_path)| {
+                                let active = self.active_view == view;
+                                let fg = if active {
+                                    theme::text_primary()
+                                } else {
+                                    theme::text_secondary()
+                                };
+                                div()
+                                    .id(ElementId::Name(format!("nav-{label}").into()))
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .w(px(tab_width))
+                                    .h(px(26.0))
+                                    .mr(px(if view == NavView::Browsers {
+                                        0.0
+                                    } else {
+                                        tab_gap
+                                    }))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        if !active {
+                                            s.text_color(theme::text_primary())
                                         } else {
-                                            dot.into_any_element()
+                                            s
                                         }
                                     })
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_click(cx.listener(move |root, _, _, cx| {
+                                        root.switch_view(view, cx);
+                                    }))
+                                    .child(
+                                        Icon::default()
+                                            .path(icon_path)
+                                            .size(px(14.0))
+                                            .text_color(if active {
+                                                theme::accent()
+                                            } else {
+                                                fg
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .child(status_label),
-                                    ),
-                            )
-                            .when_some(self.available_update.clone(), |this, rel| {
-                                this.child(
-                                    Button::new("titlebar-update-btn")
-                                        .primary()
-                                        .xsmall()
-                                        .label(format!("v{}", rel.version))
-                                        .on_click(cx.listener(move |root, _, _, cx| {
-                                            root.update_install_error = None;
-                                            root.update_modal = Some(rel.clone());
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child({
-                                let btn = Button::new("titlebar-settings-btn")
-                                    .small()
-                                    .icon(Icon::default().path("icons/settings.svg").size(px(14.0)))
-                                    .on_click(cx.listener(|root, _, _, cx| {
-                                        root.settings_open = !root.settings_open;
-                                        if root.settings_open {
-                                            root.settings_anim_gen =
-                                                root.settings_anim_gen.wrapping_add(1);
-                                            root.refresh_diagnostics();
-                                        }
-                                        cx.notify();
-                                    }));
-                                if compact {
-                                    btn
-                                } else {
-                                    btn.label("Settings")
-                                }
-                            }),
+                                            .font_weight(if active {
+                                                gpui_kit::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui_kit::FontWeight::MEDIUM
+                                            })
+                                            .text_color(fg)
+                                            .child(label),
+                                    )
+                            })),
                     ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .pr_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px_2p5()
+                            .h(px(26.0))
+                            .rounded_full()
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_hairline())
+                            .window_control_area(WindowControlArea::Drag)
+                            .child({
+                                let dot = div().size(px(7.0)).rounded_full().bg(status_color);
+                                if status_pulse {
+                                    dot.with_animation(
+                                        "status-pill-pulse",
+                                        Animation::new(Duration::from_millis(2000))
+                                            .repeat()
+                                            .with_max_fps(12.0)
+                                            .with_easing(pulsating_between(0.45, 1.0)),
+                                        move |this, delta| this.opacity(delta),
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    dot.into_any_element()
+                                }
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(status_label),
+                            ),
+                    )
+                    .when_some(self.available_update.clone(), |this, rel| {
+                        this.child(
+                            Button::new("titlebar-update-btn")
+                                .primary()
+                                .xsmall()
+                                .label(format!("v{}", rel.version))
+                                .on_click(cx.listener(move |root, _, _, cx| {
+                                    root.update_install_error = None;
+                                    root.update_modal = Some(rel.clone());
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child({
+                        let btn = Button::new("titlebar-settings-btn")
+                            .small()
+                            .icon(Icon::default().path("icons/settings.svg").size(px(14.0)))
+                            .on_click(cx.listener(|root, _, _, cx| {
+                                root.settings_open = !root.settings_open;
+                                if root.settings_open {
+                                    root.settings_anim_gen =
+                                        root.settings_anim_gen.wrapping_add(1);
+                                    root.refresh_diagnostics();
+                                }
+                                cx.notify();
+                            }));
+                        if compact {
+                            btn
+                        } else {
+                            btn.label("Settings")
+                        }
+                    }),
+            )
+            .child(
+                TitleBar::new()
+                    .w(px(138.0))
+                    .h(px(47.0))
+                    .bg(theme::bg_canvas()),
             )
     }
 
