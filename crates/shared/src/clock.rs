@@ -196,6 +196,13 @@ impl LockClockTracker {
         sntp_utc: Option<DateTime<Utc>>,
         active_allowance_ids: &HashSet<String>,
     ) -> ClockTickOutcome {
+        let prev_trusted_utc = self.trusted_utc;
+        let prev_effective = EffectiveRule::compute_union(
+            &state.blocks,
+            prev_trusted_utc,
+            state.fail_closed_tamper,
+        );
+
         let now_mono = clock.monotonic_ms();
         let now_wall = clock.wall_utc();
 
@@ -257,10 +264,7 @@ impl LockClockTracker {
             self.trusted_utc += chrono::Duration::seconds(delta_mono_secs as i64);
         }
 
-        let prev_effective =
-            EffectiveRule::compute_union(&state.blocks, self.trusted_utc, state.fail_closed_tamper);
-
-        let verified_utc = if sntp_utc.is_some() || !state.wall_clock_tampered {
+        let verified_utc = if accepted_sntp.is_some() || !state.wall_clock_tampered {
             Some(self.trusted_utc)
         } else {
             None
@@ -290,15 +294,26 @@ impl LockClockTracker {
                         }
                     }
                 }
-                LockType::UntilDate { .. } => {
-                    // Temporary compatibility until Task 2 implements UntilDate expiry in clock.rs
+                LockType::UntilDate { lock_end_utc } => {
+                    if deadline_crossed(
+                        prev_trusted_utc,
+                        self.trusted_utc,
+                        *lock_end_utc,
+                        state.fail_closed_tamper,
+                    ) {
+                        lock_expired = true;
+                    }
                 }
                 LockType::Schedule { lock_end_utc, .. } => {
-                    if lock_end_utc.is_some_and(|end| self.trusted_utc >= end) {
-                        // Schedule term finished
-                        if prev_effective.locked {
-                            lock_expired = true;
-                        }
+                    if lock_end_utc.is_some_and(|end| {
+                        deadline_crossed(
+                            prev_trusted_utc,
+                            self.trusted_utc,
+                            end,
+                            state.fail_closed_tamper,
+                        )
+                    }) {
+                        lock_expired = true;
                     }
                 }
                 LockType::Allowance {
@@ -373,15 +388,26 @@ impl LockClockTracker {
             }
         }
 
+        let prev_cooldown_len = state.active_cooldowns.len();
+        let trusted_utc = self.trusted_utc;
+        state.active_cooldowns.retain(|block_id, _| {
+            state
+                .blocks
+                .iter()
+                .any(|b| b.id == *block_id && b.is_locked_at(trusted_utc))
+        });
+        let cooldowns_pruned = state.active_cooldowns.len() != prev_cooldown_len;
+
         let next_effective =
             EffectiveRule::compute_union(&state.blocks, self.trusted_utc, state.fail_closed_tamper);
-        let effective_changed = next_effective != prev_effective;
+        let effective_changed = effective_rules_differ(&prev_effective, &next_effective);
 
         let since_checkpoint_ms = now_mono.saturating_sub(self.last_checkpoint_mono_ms);
         let should_checkpoint = since_checkpoint_ms >= CHECKPOINT_INTERVAL_MS
             || lock_expired
             || effective_changed
-            || wall_jump_detected;
+            || wall_jump_detected
+            || cooldowns_pruned;
 
         if should_checkpoint {
             self.last_checkpoint_mono_ms = now_mono;
@@ -406,6 +432,27 @@ impl LockClockTracker {
             allowance_sync_due,
         }
     }
+}
+
+fn deadline_crossed(
+    prev_trusted_utc: DateTime<Utc>,
+    curr_trusted_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+    fail_closed_tamper: bool,
+) -> bool {
+    !fail_closed_tamper && prev_trusted_utc < end_utc && curr_trusted_utc >= end_utc
+}
+
+fn effective_rules_differ(prev: &EffectiveRule, next: &EffectiveRule) -> bool {
+    prev.locked != next.locked
+        || prev.restricts_browsers != next.restricts_browsers
+        || prev.blocked_exes != next.blocked_exes
+        || prev.blocked_window_titles != next.blocked_window_titles
+        || prev.allowed_browsers != next.allowed_browsers
+        || prev.exempt_renderer_exes != next.exempt_renderer_exes
+        || prev.youtube != next.youtube
+        || prev.websites != next.websites
+        || prev.block_pip != next.block_pip
 }
 
 #[cfg(test)]
@@ -682,5 +729,174 @@ mod tests {
         assert!(out3.lock_expired);
         assert!(out3.effective_changed);
         assert!(!state.blocks[0].is_locked_at(t0));
+    }
+
+    #[test]
+    fn until_date_expires_at_trusted_utc_and_ignores_offline_jump() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let lock_end = t0 + Duration::hours(2);
+        let clock = MockClock {
+            mono_ms: Mutex::new(1_000),
+            wall_utc: Mutex::new(t0),
+            sntp_utc: Mutex::new(None),
+        };
+        let mut tracker = LockClockTracker::new(&clock);
+        let mut state = PersistedState {
+            rules_version: 1,
+            blocks: vec![BlockProfile {
+                id: "until-lock".into(),
+                name: "Until Date Lock".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::UntilDate {
+                    lock_end_utc: lock_end,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            }],
+            last_checkpoint_utc: t0,
+            last_checkpoint_monotonic_ms: 1_000,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+            active_cooldowns: std::collections::BTreeMap::new(),
+        };
+
+        assert!(state.blocks[0].is_locked_at(tracker.trusted_utc()));
+        assert!(state.blocks[0].is_actively_blocking(tracker.trusted_utc()));
+
+        // User jumps wall clock forward past lock_end offline while only 5s elapsed monotonically.
+        *clock.mono_ms.lock().unwrap() = 6_000;
+        *clock.wall_utc.lock().unwrap() = lock_end + Duration::hours(3);
+        let out_jump = tracker.tick(&mut state, &clock, true);
+        assert!(out_jump.wall_jump_detected);
+        assert!(!out_jump.lock_expired);
+        assert!(state.wall_clock_tampered);
+        assert_eq!(tracker.trusted_utc(), t0 + Duration::seconds(5));
+        assert!(state.blocks[0].is_locked_at(tracker.trusted_utc()));
+        assert!(state.blocks[0].is_actively_blocking(tracker.trusted_utc()));
+
+        // SNTP verifies real UTC time past lock_end -> lock expires and clears tamper flag.
+        let verified_time = lock_end + Duration::minutes(10);
+        *clock.sntp_utc.lock().unwrap() = Some(verified_time);
+        *clock.mono_ms.lock().unwrap() = 7_000;
+        let out_expire = tracker.tick(&mut state, &clock, true);
+        assert!(out_expire.lock_expired);
+        assert!(out_expire.effective_changed);
+        assert!(out_expire.should_checkpoint);
+        assert!(!state.wall_clock_tampered);
+        assert_eq!(tracker.trusted_utc(), verified_time);
+        assert!(!state.blocks[0].is_locked_at(tracker.trusted_utc()));
+        assert!(!state.blocks[0].is_actively_blocking(tracker.trusted_utc()));
+
+        // Subsequent tick after expiry must not re-fire lock_expired or effective_changed.
+        *clock.sntp_utc.lock().unwrap() = None;
+        *clock.mono_ms.lock().unwrap() = 8_000;
+        *clock.wall_utc.lock().unwrap() = verified_time + Duration::seconds(1);
+        let out_after = tracker.tick(&mut state, &clock, false);
+        assert!(!out_after.lock_expired);
+        assert!(!out_after.effective_changed);
+    }
+
+    #[test]
+    fn persisted_cooldown_survives_reboot_and_resists_offline_jump() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let until_end = t0 + Duration::hours(4);
+        let until_cd_deadline = t0 + Duration::seconds(3600);
+        let ongoing_cd_deadline = t0 + Duration::seconds(7200);
+
+        let mut active_cooldowns = std::collections::BTreeMap::new();
+        active_cooldowns.insert("until-cd".to_string(), until_cd_deadline);
+        active_cooldowns.insert("ongoing-cd".to_string(), ongoing_cd_deadline);
+
+        let mut state = PersistedState {
+            rules_version: 2,
+            blocks: vec![
+                BlockProfile {
+                    id: "until-cd".into(),
+                    name: "Until Cooldown".into(),
+                    enabled: true,
+                    rule: BlockRule::default(),
+                    lock_type: LockType::UntilDate {
+                        lock_end_utc: until_end,
+                    },
+                    unlock_method: UnlockMethod::Cooldown { wait_secs: 3600 },
+                },
+                BlockProfile {
+                    id: "ongoing-cd".into(),
+                    name: "Ongoing Schedule Cooldown".into(),
+                    enabled: true,
+                    rule: BlockRule::default(),
+                    lock_type: LockType::Schedule {
+                        windows: vec![],
+                        lock_end_utc: None,
+                    },
+                    unlock_method: UnlockMethod::Cooldown { wait_secs: 7200 },
+                },
+            ],
+            last_checkpoint_utc: t0 + Duration::minutes(10),
+            last_checkpoint_monotonic_ms: 600_000,
+            last_sntp_verified_utc: Some(t0 + Duration::minutes(10)),
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+            active_cooldowns,
+        };
+
+        // Simulate clean reboot 20 minutes after t0: monotonic_ms resets below prior checkpoint.
+        let clock = MockClock {
+            mono_ms: Mutex::new(3_000),
+            wall_utc: Mutex::new(t0 + Duration::minutes(20)),
+            sntp_utc: Mutex::new(None),
+        };
+        let mut tracker = LockClockTracker::from_persisted(&clock, &mut state);
+        assert_eq!(tracker.trusted_utc(), t0 + Duration::minutes(20));
+        let rem_secs = (state.active_cooldowns["until-cd"] - tracker.trusted_utc()).num_seconds();
+        assert_eq!(rem_secs, 2400);
+
+        // Offline forward wall-clock jump (+3h, past cooldown deadline) must not bypass cooldown.
+        *clock.mono_ms.lock().unwrap() = 8_000;
+        *clock.wall_utc.lock().unwrap() = t0 + Duration::hours(3);
+        let out_jump = tracker.tick(&mut state, &clock, false);
+        assert!(out_jump.wall_jump_detected);
+        assert!(state.wall_clock_tampered);
+        assert_eq!(
+            tracker.trusted_utc(),
+            t0 + Duration::minutes(20) + Duration::seconds(5)
+        );
+        assert_eq!(
+            (state.active_cooldowns["until-cd"] - tracker.trusted_utc()).num_seconds(),
+            2395
+        );
+
+        // Simulate a second reboot while tampered: from_persisted retains monotonic checkpoint, not wall jump.
+        state.last_checkpoint_utc = tracker.trusted_utc();
+        state.last_checkpoint_monotonic_ms = 8_000;
+        *clock.mono_ms.lock().unwrap() = 2_000;
+        let mut tracker2 = LockClockTracker::from_persisted(&clock, &mut state);
+        assert_eq!(
+            tracker2.trusted_utc(),
+            t0 + Duration::minutes(20) + Duration::seconds(5)
+        );
+        assert_eq!(
+            (state.active_cooldowns["until-cd"] - tracker2.trusted_utc()).num_seconds(),
+            2395
+        );
+
+        // SNTP advances past until_end -> "until-cd" expires and its cooldown entry is pruned,
+        // while "ongoing-cd" remains locked and keeps its cooldown entry.
+        *clock.sntp_utc.lock().unwrap() = Some(until_end + Duration::minutes(5));
+        *clock.mono_ms.lock().unwrap() = 5_000;
+        let out_expire = tracker2.tick(&mut state, &clock, true);
+        assert!(out_expire.lock_expired);
+        assert!(out_expire.should_checkpoint);
+        assert!(!state.active_cooldowns.contains_key("until-cd"));
+        assert!(state.active_cooldowns.contains_key("ongoing-cd"));
+
+        // Subsequent tick does not keep firing lock_expired for the already-expired until-cd block
+        // even though ongoing-cd keeps EffectiveRule::locked == true.
+        *clock.sntp_utc.lock().unwrap() = None;
+        *clock.mono_ms.lock().unwrap() = 6_000;
+        *clock.wall_utc.lock().unwrap() = until_end + Duration::minutes(5) + Duration::seconds(1);
+        let out_steady = tracker2.tick(&mut state, &clock, false);
+        assert!(!out_steady.lock_expired);
     }
 }

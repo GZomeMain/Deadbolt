@@ -11,6 +11,7 @@ const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum LockKind {
     Timer,
+    UntilDate,
     Schedule,
     Allowance,
     Routine,
@@ -78,6 +79,10 @@ pub struct BlockProfileSummary {
     #[serde(default)]
     pub can_extend: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_end_utc: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub is_ongoing_schedule: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance_remaining_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance_daily_budget_secs: Option<u64>,
@@ -97,7 +102,12 @@ impl BlockProfileSummary {
         let remaining_secs = profile.display_remaining_secs(now_utc);
         let unlock_kind = UnlockKind::from(&profile.unlock_method);
         let target_summary = format_target_summary(&profile.rule);
-        let can_extend = !matches!(profile.lock_type, LockType::Allowance { .. });
+        let can_extend = !matches!(
+            profile.lock_type,
+            LockType::Allowance { .. } | LockType::Schedule { lock_end_utc: None, .. }
+        );
+        let mut lock_end_utc = None;
+        let mut is_ongoing_schedule = false;
         let mut allowance_remaining_secs = None;
         let mut allowance_daily_budget_secs = None;
         let mut routine_phase = None;
@@ -106,8 +116,17 @@ impl BlockProfileSummary {
 
         let lock_type = match &profile.lock_type {
             LockType::Timer { .. } => LockKind::Timer,
-            LockType::UntilDate { .. } => LockKind::Timer, // Temporary compatibility until Task 2 adds LockKind::UntilDate
-            LockType::Schedule { .. } => LockKind::Schedule,
+            LockType::UntilDate { lock_end_utc: end } => {
+                lock_end_utc = Some(*end);
+                LockKind::UntilDate
+            }
+            LockType::Schedule {
+                lock_end_utc: end, ..
+            } => {
+                lock_end_utc = *end;
+                is_ongoing_schedule = end.is_none();
+                LockKind::Schedule
+            }
             LockType::Allowance {
                 daily_budget_secs,
                 used_today_secs,
@@ -148,6 +167,8 @@ impl BlockProfileSummary {
             unlock_kind,
             target_summary,
             can_extend,
+            lock_end_utc,
+            is_ongoing_schedule,
             allowance_remaining_secs,
             allowance_daily_budget_secs,
             routine_phase,
@@ -272,7 +293,10 @@ pub enum HbClientMessage {
         request_id: Option<String>,
     },
     StartQuickLock {
+        #[serde(default)]
         duration_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_utc: Option<DateTime<Utc>>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -281,8 +305,14 @@ pub enum HbClientMessage {
         block_shorts: Option<bool>,
         #[serde(default)]
         block_home_feed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_search: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_live: Option<bool>,
         #[serde(default)]
         block_pip: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        yt_channels: Vec<String>,
         #[serde(default)]
         request_id: Option<String>,
     },
@@ -300,7 +330,21 @@ pub enum HbClientMessage {
         domain: String,
         #[serde(default)]
         duration_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_utc: Option<DateTime<Utc>>,
         #[serde(default)]
+        request_id: Option<String>,
+    },
+    BlockYoutubeChannel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handle: Option<String>,
+        #[serde(default)]
+        duration_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_utc: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
     OpenUi {
@@ -330,7 +374,10 @@ pub enum AdminRequest {
         duration_secs: Option<u64>,
     },
     StartQuickLock {
+        #[serde(default)]
         duration_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_utc: Option<DateTime<Utc>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default)]
@@ -339,8 +386,14 @@ pub enum AdminRequest {
         block_shorts: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         block_home_feed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_search: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_live: Option<bool>,
         #[serde(default)]
         block_pip: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        yt_channels: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unlock_method: Option<UnlockMethod>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,11 +604,15 @@ mod tests {
             quick_msg,
             HbClientMessage::StartQuickLock {
                 duration_secs: 1800,
+                until_utc: None,
                 name: None,
                 domains: vec!["reddit.com".into()],
                 block_shorts: None,
                 block_home_feed: None,
+                block_search: None,
+                block_live: None,
                 block_pip: false,
+                yt_channels: vec![],
                 request_id: Some("r2".into()),
             }
         );
@@ -593,6 +650,7 @@ mod tests {
             HbClientMessage::BlockSite {
                 domain: "reddit.com".into(),
                 duration_secs: 1800,
+                until_utc: None,
                 request_id: Some("r4".into()),
             }
         );
@@ -605,5 +663,187 @@ mod tests {
                 request_id: Some("r5".into()),
             }
         );
+    }
+
+    #[test]
+    fn until_date_and_ongoing_schedule_sync_roundtrip() {
+        use chrono::TimeZone;
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let until_end = Utc.with_ymd_and_hms(2026, 12, 20, 9, 0, 0).unwrap();
+        let sched_end = Utc.with_ymd_and_hms(2026, 12, 25, 17, 0, 0).unwrap();
+
+        let blocks = vec![
+            BlockProfile {
+                id: "until-profile".into(),
+                name: "Until Dec 20".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::UntilDate {
+                    lock_end_utc: until_end,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+            BlockProfile {
+                id: "ongoing-sched".into(),
+                name: "Ongoing Schedule".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Schedule {
+                    windows: vec![],
+                    lock_end_utc: None,
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+            BlockProfile {
+                id: "dated-sched".into(),
+                name: "Dated Schedule".into(),
+                enabled: true,
+                rule: BlockRule::default(),
+                lock_type: LockType::Schedule {
+                    windows: vec![],
+                    lock_end_utc: Some(sched_end),
+                },
+                unlock_method: UnlockMethod::Unbreakable,
+            },
+        ];
+
+        let sync = build_sync_message(11, Some(EffectiveRule::default()), &blocks, now, None);
+        let json = serde_json::to_string(&sync).unwrap();
+        assert!(json.contains(r#""lock_type":"until_date""#));
+        assert!(json.contains(r#""is_ongoing_schedule":true"#));
+        let decoded: HbServerMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(sync, decoded);
+
+        let HbServerMessage::Sync { profiles, .. } = decoded else {
+            panic!("expected Sync");
+        };
+        assert_eq!(profiles.len(), 3);
+
+        assert_eq!(profiles[0].lock_type, LockKind::UntilDate);
+        assert_eq!(profiles[0].lock_end_utc, Some(until_end));
+        assert!(!profiles[0].is_ongoing_schedule);
+        assert!(profiles[0].can_extend);
+        assert!(profiles[0].locked);
+
+        assert_eq!(profiles[1].lock_type, LockKind::Schedule);
+        assert_eq!(profiles[1].lock_end_utc, None);
+        assert!(profiles[1].is_ongoing_schedule);
+        assert!(!profiles[1].can_extend);
+        assert!(profiles[1].locked);
+
+        assert_eq!(profiles[2].lock_type, LockKind::Schedule);
+        assert_eq!(profiles[2].lock_end_utc, Some(sched_end));
+        assert!(!profiles[2].is_ongoing_schedule);
+        assert!(profiles[2].can_extend);
+
+        // Legacy BlockProfileSummary JSON without lock_end_utc or is_ongoing_schedule deserializes cleanly
+        let legacy_summary: BlockProfileSummary = serde_json::from_str(
+            r#"{"id":"legacy","name":"Legacy","enabled":true,"lock_type":"schedule","locked":true,"remaining_secs":100}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_summary.lock_end_utc, None);
+        assert!(!legacy_summary.is_ongoing_schedule);
+    }
+
+    #[test]
+    fn extension_until_utc_and_channel_messages_roundtrip() {
+        use chrono::TimeZone;
+
+        let target_utc = Utc.with_ymd_and_hms(2026, 12, 22, 23, 59, 0).unwrap();
+
+        let quick_until = HbClientMessage::StartQuickLock {
+            duration_secs: 0,
+            until_utc: Some(target_utc),
+            name: Some("Focus".into()),
+            domains: vec!["reddit.com".into()],
+            block_shorts: Some(true),
+            block_home_feed: Some(true),
+            block_search: Some(true),
+            block_live: Some(true),
+            block_pip: true,
+            yt_channels: vec![
+                "UC1234567890123456789012".into(),
+                "@distracting".into(),
+            ],
+            request_id: Some("req-ql".into()),
+        };
+        let quick_json = serde_json::to_string(&quick_until).unwrap();
+        let quick_decoded: HbClientMessage = serde_json::from_str(&quick_json).unwrap();
+        assert_eq!(quick_until, quick_decoded);
+
+        // StartQuickLock omitting duration_secs when until_utc is set deserializes cleanly
+        let quick_no_dur: HbClientMessage = serde_json::from_str(
+            r#"{"type":"start_quick_lock","until_utc":"2026-12-22T23:59:00Z","block_search":true,"block_live":false,"yt_channels":["@test"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            quick_no_dur,
+            HbClientMessage::StartQuickLock {
+                duration_secs: 0,
+                until_utc: Some(dt),
+                block_search: Some(true),
+                block_live: Some(false),
+                ..
+            } if dt == target_utc
+        ));
+
+        let block_site = HbClientMessage::BlockSite {
+            domain: "x.com".into(),
+            duration_secs: 0,
+            until_utc: Some(target_utc),
+            request_id: Some("req-site".into()),
+        };
+        let site_json = serde_json::to_string(&block_site).unwrap();
+        let site_decoded: HbClientMessage = serde_json::from_str(&site_json).unwrap();
+        assert_eq!(block_site, site_decoded);
+
+        let block_yt = HbClientMessage::BlockYoutubeChannel {
+            channel_id: Some("UC1234567890123456789012".into()),
+            handle: Some("@distracting".into()),
+            duration_secs: 0,
+            until_utc: Some(target_utc),
+            request_id: Some("req-yt".into()),
+        };
+        let yt_json = serde_json::to_string(&block_yt).unwrap();
+        assert!(yt_json.contains(r#""type":"block_youtube_channel""#));
+        let yt_decoded: HbClientMessage = serde_json::from_str(&yt_json).unwrap();
+        assert_eq!(block_yt, yt_decoded);
+
+        let admin_ql = AdminRequest::StartQuickLock {
+            duration_secs: 0,
+            until_utc: Some(target_utc),
+            name: None,
+            domains: vec!["youtube.com".into()],
+            block_shorts: Some(false),
+            block_home_feed: Some(false),
+            block_search: Some(true),
+            block_live: Some(true),
+            block_pip: false,
+            yt_channels: vec!["UC1234567890123456789012".into()],
+            unlock_method: None,
+            block_taskmgr: Some(true),
+            allow_zero_extend_when_locked: false,
+        };
+        let admin_json = serde_json::to_string(&admin_ql).unwrap();
+        let admin_decoded: AdminRequest = serde_json::from_str(&admin_json).unwrap();
+        assert_eq!(admin_ql, admin_decoded);
+
+        // Legacy AdminRequest::StartQuickLock JSON without new fields deserializes with defaults
+        let legacy_admin: AdminRequest = serde_json::from_str(
+            r#"{"type":"start_quick_lock","duration_secs":900,"domains":["reddit.com"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_admin,
+            AdminRequest::StartQuickLock {
+                duration_secs: 900,
+                until_utc: None,
+                block_search: None,
+                block_live: None,
+                yt_channels,
+                ..
+            } if yt_channels.is_empty()
+        ));
     }
 }
