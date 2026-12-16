@@ -39,7 +39,7 @@ impl DeadboltRoot {
                 "Schedule",
                 LockType::Schedule {
                     windows: vec![],
-                    lock_end_utc: now + chrono::Duration::days(7),
+                    lock_end_utc: Some(now + chrono::Duration::days(7)),
                 },
             ),
             (
@@ -171,6 +171,17 @@ impl DeadboltRoot {
                     );
             }
 
+            LockType::UntilDate { lock_end_utc } => {
+                let local_end = lock_end_utc.with_timezone(&Local);
+                root_col = root_col.child(
+                    div()
+                        .font_family(theme::font_mono())
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(format!("Locked until {}", local_end.format("%d/%m/%Y %H:%M"))),
+                );
+            }
+
             LockType::Schedule {
                 windows,
                 lock_end_utc,
@@ -191,7 +202,13 @@ impl DeadboltRoot {
                 ];
                 let valid_win =
                     validate_hhmm(&ed.new_win_start) && validate_hhmm(&ed.new_win_end);
-                let local_end = lock_end_utc.with_timezone(&Local);
+                let end_label = match lock_end_utc {
+                    Some(end) => {
+                        let local_end = end.with_timezone(&Local);
+                        format!("Ends {}", local_end.format("%Y-%m-%d %H:%M"))
+                    }
+                    None => "Ongoing (no end date)".to_string(),
+                };
 
                 root_col = root_col
                     .child(widgets::section_label(format!("WINDOWS ({local_tz})")))
@@ -384,7 +401,7 @@ impl DeadboltRoot {
                                     .font_family(theme::font_mono())
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child(format!("Ends {}", local_end.format("%Y-%m-%d %H:%M"))),
+                                    .child(end_label),
                             ),
                     );
             }

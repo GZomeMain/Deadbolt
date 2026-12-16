@@ -1,6 +1,7 @@
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
 use shared::hmac_auth::{generate_nonce_hex, hash_passcode};
 use shared::protocol::ServiceStatus;
 use shared::schema::{
@@ -8,8 +9,89 @@ use shared::schema::{
     ExemptRenderer, LockType, UnlockMethod, WebsiteRule, YoutubeRule,
 };
 
-use super::guards::{validate_hhmm, RandomTextInputGuard};
+use super::date_input::{
+    default_until_local_dmy_hm, format_utc_to_local_dmy_hm, parse_dmy_hm_to_utc,
+};
+use super::guards::{validate_end_hhmm, validate_hhmm, RandomTextInputGuard};
 use super::shortcuts::InstalledBrowser;
+
+pub const MIN_COOLDOWN_SECS: u64 = 5;
+pub const MAX_COOLDOWN_SECS: u64 = 2_592_000;
+
+/// Unit selector for multi-unit cooldown inputs (`5s` up to `30d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CooldownUnit {
+    #[default]
+    Secs,
+    Mins,
+    Hours,
+    Days,
+}
+
+impl CooldownUnit {
+    #[allow(dead_code)] // Consumed in Task 5 UI
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Secs => "s",
+            Self::Mins => "m",
+            Self::Hours => "h",
+            Self::Days => "d",
+        }
+    }
+}
+
+/// Converts `(val, unit)` to cooldown seconds clamped to `5..=2_592_000` (5s..=30d).
+#[allow(dead_code)] // Consumed in Task 5 UI
+pub fn cooldown_to_secs(val: u64, unit: CooldownUnit) -> u64 {
+    let mult = match unit {
+        CooldownUnit::Secs => 1,
+        CooldownUnit::Mins => 60,
+        CooldownUnit::Hours => 3600,
+        CooldownUnit::Days => 86_400,
+    };
+    val.saturating_mul(mult)
+        .clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS)
+}
+
+/// Decomposes cooldown seconds into `(value, unit)` picking the largest exact unit.
+pub fn secs_to_cooldown_parts(secs: u64) -> (u64, CooldownUnit) {
+    let clamped = secs.clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS);
+    if clamped % 86_400 == 0 {
+        (clamped / 86_400, CooldownUnit::Days)
+    } else if clamped % 3600 == 0 {
+        (clamped / 3600, CooldownUnit::Hours)
+    } else if clamped % 60 == 0 {
+        (clamped / 60, CooldownUnit::Mins)
+    } else {
+        (clamped, CooldownUnit::Secs)
+    }
+}
+
+/// Formats a duration in seconds as compact human-readable parts (e.g. `"2d 4h 15m"`, `"6h"`, `"30s"`).
+pub fn format_duration_human(secs: u64) -> String {
+    if secs == 0 {
+        return "0s".into();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if rem > 0 {
+        parts.push(format!("{rem}s"));
+    }
+    parts.join(" ")
+}
 
 #[derive(Debug, Clone)]
 pub enum UnlockModalState {
@@ -77,6 +159,8 @@ pub struct BlockEditorState {
     pub sub_tab: EditorSubTab,
     pub timer_hours: u64,
     pub timer_mins: u64,
+    pub until_date_str: String,
+    pub until_time_str: String,
     pub sched_days: u64,
     pub sched_hours: u64,
     pub new_win_days: [bool; 7],
@@ -88,6 +172,10 @@ pub struct BlockEditorState {
     pub routine_cycles: u32,
     pub passcode_new: String,
     pub passcode_confirm: String,
+    #[allow(dead_code)] // Consumed in Task 5 UI
+    pub cooldown_val: u64,
+    #[allow(dead_code)] // Consumed in Task 5 UI
+    pub cooldown_unit: CooldownUnit,
 }
 
 impl BlockEditorState {
@@ -103,11 +191,23 @@ impl BlockEditorState {
         };
 
         let (sched_days, sched_hours) = match &profile.lock_type {
-            LockType::Schedule { lock_end_utc, .. } => {
-                let hrs = ((*lock_end_utc - now).num_hours().max(1)) as u64;
+            LockType::Schedule {
+                lock_end_utc: Some(end),
+                ..
+            } => {
+                let hrs = ((*end - now).num_hours().max(1)) as u64;
                 (hrs / 24, hrs % 24)
             }
             _ => (7, 0),
+        };
+
+        let (until_date_str, until_time_str) = match &profile.lock_type {
+            LockType::UntilDate { lock_end_utc }
+            | LockType::Schedule {
+                lock_end_utc: Some(lock_end_utc),
+                ..
+            } => format_utc_to_local_dmy_hm(*lock_end_utc),
+            _ => default_until_local_dmy_hm(now),
         };
 
         let allowance_mins = match &profile.lock_type {
@@ -131,6 +231,11 @@ impl BlockEditorState {
             _ => (25, 5, 4),
         };
 
+        let (cooldown_val, cooldown_unit) = match &profile.unlock_method {
+            UnlockMethod::Cooldown { wait_secs } => secs_to_cooldown_parts(*wait_secs),
+            _ => (5, CooldownUnit::Mins),
+        };
+
         let live_baseline = (!is_new).then(|| profile.clone());
 
         Self {
@@ -140,6 +245,8 @@ impl BlockEditorState {
             sub_tab: EditorSubTab::Apps,
             timer_hours,
             timer_mins,
+            until_date_str,
+            until_time_str,
             sched_days,
             sched_hours,
             new_win_days: [true, true, true, true, true, false, false],
@@ -151,6 +258,8 @@ impl BlockEditorState {
             routine_cycles,
             passcode_new: String::new(),
             passcode_confirm: String::new(),
+            cooldown_val,
+            cooldown_unit,
         }
     }
 
@@ -259,51 +368,69 @@ pub fn prepare_editor_profile_for_save(
     }
     ed.profile.enabled = arm_lock;
 
-    if arm_lock {
-        match &mut ed.profile.lock_type {
-            LockType::Timer {
-                remaining_monotonic_secs,
-            } => {
-                if *remaining_monotonic_secs == 0 {
-                    *remaining_monotonic_secs =
-                        (ed.timer_hours * 3600 + ed.timer_mins * 60).max(60);
-                }
+    match &mut ed.profile.lock_type {
+        LockType::Timer {
+            remaining_monotonic_secs,
+        } => {
+            if arm_lock && *remaining_monotonic_secs == 0 {
+                *remaining_monotonic_secs =
+                    (ed.timer_hours * 3600 + ed.timer_mins * 60).max(60);
             }
-            LockType::Schedule { lock_end_utc, .. } => {
-                if *lock_end_utc <= now {
-                    let d = ed.sched_days as i64;
-                    let h = ed.sched_hours as i64;
-                    *lock_end_utc =
-                        now + chrono::Duration::days(d) + chrono::Duration::hours(h.max(1));
-                }
-            }
-            LockType::Routine {
-                work_secs,
-                break_secs,
-                remaining_cycles,
-                phase_remaining_secs,
-                in_break,
-            } => {
-                if *remaining_cycles == 0 {
-                    *work_secs = ed.routine_work_mins.max(1) * 60;
-                    *break_secs = ed.routine_break_mins * 60;
-                    *remaining_cycles = ed.routine_cycles.max(1);
-                    *in_break = false;
-                    *phase_remaining_secs = *work_secs;
-                }
-            }
-            LockType::Allowance { .. } => {}
         }
+        LockType::UntilDate { lock_end_utc } => {
+            let formatted = format_utc_to_local_dmy_hm(*lock_end_utc);
+            if ed.until_date_str.trim() != formatted.0 || ed.until_time_str.trim() != formatted.1 {
+                *lock_end_utc = parse_dmy_hm_to_utc(&ed.until_date_str, &ed.until_time_str)?;
+            }
+            if arm_lock && *lock_end_utc <= now {
+                return Err("Target unlock date/time must be in the future.".into());
+            }
+        }
+        LockType::Schedule { lock_end_utc, .. } => {
+            if let Some(end) = lock_end_utc {
+                let formatted = format_utc_to_local_dmy_hm(*end);
+                if ed.until_date_str.trim() != formatted.0
+                    || ed.until_time_str.trim() != formatted.1
+                {
+                    *end = parse_dmy_hm_to_utc(&ed.until_date_str, &ed.until_time_str)?;
+                }
+                if arm_lock && *end <= now {
+                    return Err("Schedule end date/time must be in the future.".into());
+                }
+            }
+        }
+        LockType::Routine {
+            work_secs,
+            break_secs,
+            remaining_cycles,
+            phase_remaining_secs,
+            in_break,
+        } => {
+            if arm_lock && *remaining_cycles == 0 {
+                *work_secs = ed.routine_work_mins.max(1) * 60;
+                *break_secs = ed.routine_break_mins * 60;
+                *remaining_cycles = ed.routine_cycles.max(1);
+                *in_break = false;
+                *phase_remaining_secs = *work_secs;
+            }
+        }
+        LockType::Allowance { .. } => {}
     }
 
     if let LockType::Schedule { windows, .. } = &ed.profile.lock_type {
         for w in windows {
-            if !validate_hhmm(&w.start_hhmm) || !validate_hhmm(&w.end_hhmm) {
+            if !validate_hhmm(&w.start_hhmm) || !validate_end_hhmm(&w.end_hhmm) {
                 return Err(format!(
-                    "Invalid schedule window '{}-{}'; expected 24h HH:MM.",
+                    "Invalid schedule window '{}-{}'; expected 24h HH:MM (up to 24:00 end).",
                     w.start_hhmm, w.end_hhmm
                 ));
             }
+        }
+    }
+
+    if let UnlockMethod::Cooldown { wait_secs } = &ed.profile.unlock_method {
+        if !(MIN_COOLDOWN_SECS..=MAX_COOLDOWN_SECS).contains(wait_secs) {
+            return Err("Cooldown wait must be between 5 seconds and 30 days.".into());
         }
     }
 
@@ -432,6 +559,72 @@ pub fn sync_editor_selection(
                         }
                     }
                     (
+                        LockType::UntilDate {
+                            lock_end_utc: ed_end,
+                        },
+                        LockType::UntilDate {
+                            lock_end_utc: live_end,
+                        },
+                    ) => {
+                        let base_end = prev_baseline
+                            .as_ref()
+                            .and_then(|p| match p.lock_type {
+                                LockType::UntilDate { lock_end_utc } => Some(lock_end_utc),
+                                _ => None,
+                            })
+                            .unwrap_or(*ed_end);
+                        if *ed_end == base_end {
+                            let old_fmt = format_utc_to_local_dmy_hm(base_end);
+                            let untouched_inputs = ed.until_date_str.trim() == old_fmt.0
+                                && ed.until_time_str.trim() == old_fmt.1;
+                            *ed_end = *live_end;
+                            if untouched_inputs {
+                                let (d, t) = format_utc_to_local_dmy_hm(*live_end);
+                                ed.until_date_str = d;
+                                ed.until_time_str = t;
+                            }
+                        }
+                    }
+                    (
+                        LockType::Schedule {
+                            windows: ed_w,
+                            lock_end_utc: ed_end,
+                        },
+                        LockType::Schedule {
+                            windows: live_w,
+                            lock_end_utc: live_end,
+                        },
+                    ) => {
+                        let (base_w, base_end) = prev_baseline
+                            .as_ref()
+                            .and_then(|p| match &p.lock_type {
+                                LockType::Schedule {
+                                    windows,
+                                    lock_end_utc,
+                                } => Some((windows.as_slice(), *lock_end_utc)),
+                                _ => None,
+                            })
+                            .unwrap_or((ed_w.as_slice(), *ed_end));
+                        if ed_w.as_slice() == base_w {
+                            *ed_w = live_w.clone();
+                        }
+                        if *ed_end == base_end {
+                            let untouched_inputs = base_end.is_some_and(|be| {
+                                let old_fmt = format_utc_to_local_dmy_hm(be);
+                                ed.until_date_str.trim() == old_fmt.0
+                                    && ed.until_time_str.trim() == old_fmt.1
+                            });
+                            *ed_end = *live_end;
+                            if let Some(new_end) = live_end {
+                                if untouched_inputs {
+                                    let (d, t) = format_utc_to_local_dmy_hm(*new_end);
+                                    ed.until_date_str = d;
+                                    ed.until_time_str = t;
+                                }
+                            }
+                        }
+                    }
+                    (
                         LockType::Allowance {
                             used_today_secs: ed_used,
                             last_reset_day: ed_day,
@@ -532,10 +725,15 @@ pub fn default_yt_rule() -> YoutubeRule {
 }
 
 pub fn format_hms(secs: u64) -> String {
-    let h = secs / 3600;
+    let days = secs / 86_400;
+    let h = (secs % 86_400) / 3600;
     let m = (secs % 3600) / 60;
     let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+    if days > 0 {
+        format!("{days}d {h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{h:02}:{m:02}:{s:02}")
+    }
 }
 
 pub fn lock_accent_tone(block: &BlockProfile, now: DateTime<Utc>) -> SemanticTone {
@@ -548,7 +746,9 @@ pub fn lock_accent_tone(block: &BlockProfile, now: DateTime<Utc>) -> SemanticTon
     match &block.lock_type {
         LockType::Routine { in_break: true, .. } => SemanticTone::Sage,
         LockType::Allowance { .. } | LockType::Schedule { .. } => SemanticTone::Ochre,
-        _ => SemanticTone::Vermilion,
+        LockType::Timer { .. } | LockType::UntilDate { .. } | LockType::Routine { .. } => {
+            SemanticTone::Vermilion
+        }
     }
 }
 
@@ -560,16 +760,33 @@ pub fn lock_type_badge_info(lt: &LockType, now: DateTime<Utc>) -> (String, Seman
             format!("TIMER {}", format_hms(*remaining_monotonic_secs)),
             SemanticTone::Vermilion,
         ),
+        LockType::UntilDate { lock_end_utc } => {
+            let local = lock_end_utc.with_timezone(&Local);
+            (
+                format!("UNTIL {}", local.format("%d %b %H:%M")),
+                SemanticTone::Vermilion,
+            )
+        }
         LockType::Schedule {
             windows,
             lock_end_utc,
-        } => {
-            let rem = (*lock_end_utc - now).num_seconds().max(0) as u64;
-            (
-                format!("SCHEDULE ({}w) · {}", windows.len(), format_hms(rem)),
-                SemanticTone::Ochre,
-            )
-        }
+        } => match lock_end_utc {
+            Some(end) => {
+                let rem = (*end - now).num_seconds().max(0) as u64;
+                (
+                    format!("SCHEDULE ({}w) · {}", windows.len(), format_hms(rem)),
+                    SemanticTone::Ochre,
+                )
+            }
+            None => {
+                let label = if windows.is_empty() {
+                    "SCHEDULE (24/7) · ONGOING".to_string()
+                } else {
+                    format!("SCHEDULE ({}w) · ONGOING", windows.len())
+                };
+                (label, SemanticTone::Ochre)
+            }
+        },
         LockType::Allowance {
             daily_budget_secs,
             used_today_secs,
@@ -612,9 +829,13 @@ pub fn unlock_method_badge_info(um: &UnlockMethod) -> (String, SemanticTone) {
             (format!("RANDOM {char_count}CH"), SemanticTone::Secondary)
         }
         UnlockMethod::Passcode { .. } => ("PASSCODE".into(), SemanticTone::Ochre),
-        UnlockMethod::Cooldown { wait_secs } => {
-            (format!("COOLDOWN {wait_secs}S"), SemanticTone::Ochre)
-        }
+        UnlockMethod::Cooldown { wait_secs } => (
+            format!(
+                "COOLDOWN {}",
+                format_duration_human(*wait_secs).to_ascii_uppercase()
+            ),
+            SemanticTone::Ochre,
+        ),
     }
 }
 
@@ -628,13 +849,22 @@ pub fn default_duration_label(lt: &LockType) -> String {
             } else {
                 *remaining_monotonic_secs
             };
-            if secs >= 3600 && secs % 3600 == 0 {
+            if secs >= 86_400 && secs % 86_400 == 0 {
+                format!("Saved ({}d)", secs / 86_400)
+            } else if secs >= 3600 && secs % 3600 == 0 {
                 format!("Saved ({}h)", secs / 3600)
             } else {
                 format!("Saved ({}m)", (secs / 60).max(1))
             }
         }
-        LockType::Schedule { .. } => "Saved (24h)".to_string(),
+        LockType::UntilDate { lock_end_utc } => {
+            let local = lock_end_utc.with_timezone(&Local);
+            format!("Until {}", local.format("%d %b %H:%M"))
+        }
+        LockType::Schedule { lock_end_utc, .. } => match lock_end_utc {
+            Some(end) => format!("Until {}", end.with_timezone(&Local).format("%d %b")),
+            None => "Ongoing Schedule".to_string(),
+        },
         LockType::Routine {
             work_secs,
             phase_remaining_secs,
@@ -898,5 +1128,115 @@ mod tests {
         sync_editor_selection(&[], &mut selected_block_id, &mut editor, now);
         assert!(editor.is_none());
         assert!(selected_block_id.is_none());
+    }
+
+    #[test]
+    fn format_duration_human_formats_days_hours_mins() {
+        assert_eq!(format_duration_human(0), "0s");
+        assert_eq!(format_duration_human(30), "30s");
+        assert_eq!(format_duration_human(300), "5m");
+        assert_eq!(format_duration_human(5400), "1h 30m");
+        assert_eq!(format_duration_human(2 * 86_400 + 4 * 3600 + 15 * 60), "2d 4h 15m");
+    }
+
+    #[test]
+    fn cooldown_unit_conversion_and_bounds() {
+        assert_eq!(cooldown_to_secs(0, CooldownUnit::Secs), 5);
+        assert_eq!(cooldown_to_secs(30, CooldownUnit::Secs), 30);
+        assert_eq!(cooldown_to_secs(15, CooldownUnit::Mins), 900);
+        assert_eq!(cooldown_to_secs(6, CooldownUnit::Hours), 21_600);
+        assert_eq!(cooldown_to_secs(3, CooldownUnit::Days), 259_200);
+        assert_eq!(cooldown_to_secs(40, CooldownUnit::Days), 2_592_000);
+
+        assert_eq!(secs_to_cooldown_parts(30), (30, CooldownUnit::Secs));
+        assert_eq!(secs_to_cooldown_parts(120), (2, CooldownUnit::Mins));
+        assert_eq!(secs_to_cooldown_parts(21_600), (6, CooldownUnit::Hours));
+        assert_eq!(secs_to_cooldown_parts(259_200), (3, CooldownUnit::Days));
+        assert_eq!(CooldownUnit::Secs.label(), "s");
+        assert_eq!(CooldownUnit::Mins.label(), "m");
+        assert_eq!(CooldownUnit::Hours.label(), "h");
+        assert_eq!(CooldownUnit::Days.label(), "d");
+        assert_eq!(secs_to_cooldown_parts(90), (90, CooldownUnit::Secs));
+    }
+
+    #[test]
+    fn until_date_and_ongoing_schedule_editor_save_badges_and_sync() {
+        let now = Utc::now();
+        let future = now + chrono::Duration::days(3) + chrono::Duration::seconds(35);
+        let mut profile = starter_template_no_shorts();
+        profile.lock_type = LockType::UntilDate {
+            lock_end_utc: future,
+        };
+        profile.unlock_method = UnlockMethod::Cooldown { wait_secs: 21_600 };
+
+        let mut ed = BlockEditorState::from_profile(profile.clone(), false, now);
+        assert_eq!(ed.cooldown_val, 6);
+        assert_eq!(ed.cooldown_unit, CooldownUnit::Hours);
+
+        // Untouched date/time inputs preserve sub-minute seconds on save
+        let saved = prepare_editor_profile_for_save(&mut ed, true, now).unwrap();
+        assert_eq!(
+            saved.lock_type,
+            LockType::UntilDate {
+                lock_end_utc: future
+            }
+        );
+
+        // Past date rejected when arming
+        ed.until_date_str = "01/01/2020".into();
+        ed.until_time_str = "09:00".into();
+        assert!(prepare_editor_profile_for_save(&mut ed, true, now).is_err());
+
+        // Ongoing schedule with 24:00 end window passes save without inventing end date
+        let mut sched = starter_template_no_shorts();
+        sched.lock_type = LockType::Schedule {
+            windows: vec![shared::schema::ScheduleWindow {
+                days: vec![chrono::Weekday::Mon],
+                start_hhmm: "22:00".into(),
+                end_hhmm: "24:00".into(),
+                utc_offset_mins: 0,
+            }],
+            lock_end_utc: None,
+        };
+        let mut sched_ed = BlockEditorState::from_profile(sched.clone(), false, now);
+        let saved_sched = prepare_editor_profile_for_save(&mut sched_ed, true, now).unwrap();
+        assert!(matches!(
+            saved_sched.lock_type,
+            LockType::Schedule {
+                lock_end_utc: None,
+                ..
+            }
+        ));
+
+        // Badges & formatting
+        assert_eq!(
+            format_hms(2 * 86_400 + 4 * 3600 + 15 * 60),
+            "2d 04:15:00"
+        );
+        let (um_lbl, _) = unlock_method_badge_info(&profile.unlock_method);
+        assert_eq!(um_lbl, "COOLDOWN 6H");
+        let (lt_lbl, lt_tone) = lock_type_badge_info(&profile.lock_type, now);
+        assert!(lt_lbl.starts_with("UNTIL "));
+        assert_eq!(lt_tone, SemanticTone::Vermilion);
+        let (sched_lbl, _) = lock_type_badge_info(&sched.lock_type, now);
+        assert_eq!(sched_lbl, "SCHEDULE (1w) · ONGOING");
+        assert_eq!(default_duration_label(&sched.lock_type), "Ongoing Schedule");
+
+        // sync_editor_selection updates UntilDate when extended externally while untouched
+        let mut live = profile.clone();
+        live.enabled = true;
+        let extended = future + chrono::Duration::hours(5);
+        live.lock_type = LockType::UntilDate {
+            lock_end_utc: extended,
+        };
+        let mut sel = Some(profile.id.clone());
+        let mut ed_opt = Some(BlockEditorState::from_profile(profile, false, now));
+        sync_editor_selection(&[live], &mut sel, &mut ed_opt, now);
+        assert_eq!(
+            ed_opt.as_ref().map(|e| &e.profile.lock_type),
+            Some(&LockType::UntilDate {
+                lock_end_utc: extended
+            })
+        );
     }
 }

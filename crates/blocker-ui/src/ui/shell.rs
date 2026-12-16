@@ -1819,6 +1819,7 @@ impl DeadboltRoot {
         self.save_quick_lock_prefs();
         self.ipc.send(IpcCommand::StartQuickLock {
             duration_secs: self.quick_mins.max(1) * 60,
+            until_utc: None,
             name: Some(block.name),
             domains,
             block_shorts: Some(self.quick_block_shorts),

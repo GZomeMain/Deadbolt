@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::actions::{CooldownUnit, MAX_COOLDOWN_SECS, MIN_COOLDOWN_SECS};
+
 pub const ZOOM_PRESETS: [f32; 4] = [0.85, 1.0, 1.15, 1.25];
 pub const MIN_ZOOM: f32 = 0.85;
 pub const MAX_ZOOM: f32 = 1.25;
@@ -14,6 +16,9 @@ pub const MAX_ZOOM: f32 = 1.25;
 pub struct QuickLockPrefs {
     pub name: String,
     pub mins: u64,
+    pub until_mode: bool,
+    pub until_date_str: String,
+    pub until_time_str: String,
     pub block_shorts: bool,
     pub block_home: bool,
     pub block_taskmgr: bool,
@@ -22,6 +27,7 @@ pub struct QuickLockPrefs {
     pub unlock_kind: usize,
     pub random_chars: usize,
     pub cooldown_secs: u64,
+    pub cooldown_unit: CooldownUnit,
 }
 
 impl Default for QuickLockPrefs {
@@ -29,6 +35,9 @@ impl Default for QuickLockPrefs {
         Self {
             name: "Focus Sprint".into(),
             mins: 30,
+            until_mode: false,
+            until_date_str: String::new(),
+            until_time_str: "23:59".into(),
             block_shorts: true,
             block_home: true,
             block_taskmgr: true,
@@ -37,6 +46,7 @@ impl Default for QuickLockPrefs {
             unlock_kind: 0,
             random_chars: 32,
             cooldown_secs: 120,
+            cooldown_unit: CooldownUnit::Mins,
         }
     }
 }
@@ -96,7 +106,10 @@ impl UiPrefs {
         prefs.zoom_factor = normalize_zoom(prefs.zoom_factor);
         prefs.quick_lock.mins = prefs.quick_lock.mins.clamp(1, 1440);
         prefs.quick_lock.random_chars = prefs.quick_lock.random_chars.clamp(20, 500);
-        prefs.quick_lock.cooldown_secs = prefs.quick_lock.cooldown_secs.clamp(10, 86_400);
+        prefs.quick_lock.cooldown_secs = prefs
+            .quick_lock
+            .cooldown_secs
+            .clamp(MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS);
         cap_channel_titles(&mut prefs.channel_titles, None);
         prefs
     }
@@ -216,6 +229,9 @@ mod tests {
             quick_lock: QuickLockPrefs {
                 name: "Deep Focus".into(),
                 mins: 45,
+                until_mode: true,
+                until_date_str: "24/12/2026".into(),
+                until_time_str: "22:30".into(),
                 block_shorts: true,
                 block_home: true,
                 block_taskmgr: true,
@@ -223,7 +239,8 @@ mod tests {
                 blocked_sites_text: "reddit.com, x.com".into(),
                 unlock_kind: 1,
                 random_chars: 40,
-                cooldown_secs: 180,
+                cooldown_secs: 259_200,
+                cooldown_unit: CooldownUnit::Days,
             },
             minimize_to_tray: false,
             notify_phase_and_expiry: false,
@@ -246,6 +263,9 @@ mod tests {
         assert_eq!(loaded.skipped_version.as_deref(), Some("0.1.5"));
         assert!(loaded.channel_titles.is_empty());
         assert_eq!(loaded.quick_lock.mins, 30);
+        assert!(!loaded.quick_lock.until_mode);
+        assert_eq!(loaded.quick_lock.until_time_str, "23:59");
+        assert_eq!(loaded.quick_lock.cooldown_unit, CooldownUnit::Mins);
         assert!(loaded.minimize_to_tray);
         assert!(loaded.notify_phase_and_expiry);
         assert!(!loaded.sound_alerts);

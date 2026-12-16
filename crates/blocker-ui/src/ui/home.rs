@@ -185,7 +185,7 @@ impl DeadboltRoot {
                         .max(1);
                     Some((*remaining_monotonic_secs as f32 / base as f32).clamp(0.0, 1.0))
                 }
-                LockType::Schedule { .. } => None,
+                LockType::UntilDate { .. } | LockType::Schedule { .. } => None,
             })
             .next()
             .unwrap_or(1.0);

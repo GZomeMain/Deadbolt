@@ -1,4 +1,4 @@
-use chrono::NaiveTime;
+use chrono::{DateTime, NaiveTime, Utc};
 use shared::schema::{BlockMode, BlockRule, LockType, UnlockMethod};
 
 /// Validates strict `HH:MM` 24-hour time strings for `ScheduleWindow`.
@@ -13,6 +13,11 @@ pub fn validate_hhmm(raw: &str) -> bool {
         return false;
     }
     NaiveTime::parse_from_str(trimmed, "%H:%M").is_ok()
+}
+
+/// Validates strict `HH:MM` 24-hour end times for `ScheduleWindow`, also allowing `"24:00"` (end of day).
+pub fn validate_end_hhmm(raw: &str) -> bool {
+    raw.trim() == "24:00" || validate_hhmm(raw)
 }
 
 /// Framework-agnostic input event fed to `RandomTextInputGuard`.
@@ -117,6 +122,31 @@ impl UiImmutabilityGuards {
 
     pub fn can_remove_schedule_window(locked: bool) -> bool {
         !locked
+    }
+
+    #[allow(dead_code)] // Consumed in Task 5 UI
+    pub fn can_set_until_date(
+        locked: bool,
+        curr_end: Option<DateTime<Utc>>,
+        next_end: DateTime<Utc>,
+    ) -> bool {
+        !locked || curr_end.is_none_or(|curr| next_end >= curr)
+    }
+
+    #[allow(dead_code)] // Consumed in Task 5 UI
+    pub fn can_set_schedule_end(
+        locked: bool,
+        curr_end: Option<DateTime<Utc>>,
+        next_end: Option<DateTime<Utc>>,
+    ) -> bool {
+        if !locked {
+            return true;
+        }
+        match (curr_end, next_end) {
+            (None, Some(_)) => false,
+            (Some(old_t), Some(new_t)) => new_t >= old_t,
+            (_, None) => true,
+        }
     }
 
     pub fn can_relax_allowance(locked: bool, curr_budget: u64, next_budget: u64) -> bool {
@@ -339,6 +369,33 @@ mod tests {
         assert!(!validate_hhmm("24:00"));
         assert!(!validate_hhmm("12:60"));
         assert!(!validate_hhmm("ab:cd"));
+    }
+
+    #[test]
+    fn validate_end_hhmm_accepts_24_00_and_rejects_24_01() {
+        assert!(validate_end_hhmm("24:00"));
+        assert!(validate_end_hhmm("23:59"));
+        assert!(validate_end_hhmm("00:00"));
+        assert!(!validate_end_hhmm("24:01"));
+        assert!(!validate_end_hhmm("25:00"));
+    }
+
+    #[test]
+    fn until_date_and_schedule_end_immutability_guards() {
+        let t1 = chrono::Utc::now();
+        let t2 = t1 + chrono::Duration::hours(4);
+        let t0 = t1 - chrono::Duration::hours(1);
+
+        assert!(UiImmutabilityGuards::can_set_until_date(false, Some(t1), t0));
+        assert!(UiImmutabilityGuards::can_set_until_date(true, Some(t1), t1));
+        assert!(UiImmutabilityGuards::can_set_until_date(true, Some(t1), t2));
+        assert!(!UiImmutabilityGuards::can_set_until_date(true, Some(t1), t0));
+
+        assert!(UiImmutabilityGuards::can_set_schedule_end(false, None, Some(t1)));
+        assert!(!UiImmutabilityGuards::can_set_schedule_end(true, None, Some(t1)));
+        assert!(UiImmutabilityGuards::can_set_schedule_end(true, Some(t1), None));
+        assert!(UiImmutabilityGuards::can_set_schedule_end(true, Some(t1), Some(t2)));
+        assert!(!UiImmutabilityGuards::can_set_schedule_end(true, Some(t1), Some(t0)));
     }
 
     #[test]

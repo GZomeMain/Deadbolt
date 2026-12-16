@@ -35,6 +35,7 @@ pub enum IpcCommand {
     ExtendBlock { block_id: String, add_seconds: u64 },
     StartQuickLock {
         duration_secs: u64,
+        until_utc: Option<DateTime<Utc>>,
         name: Option<String>,
         domains: Vec<String>,
         block_shorts: Option<bool>,
@@ -143,10 +144,14 @@ pub fn status_poll_flags(status: &ServiceStatus, now_utc: DateTime<Utc>) -> (boo
             LockType::Timer {
                 remaining_monotonic_secs,
             } => *remaining_monotonic_secs <= IMMINENT_TRANSITION_SECS,
-            LockType::Schedule { lock_end_utc, .. } => {
+            LockType::UntilDate { lock_end_utc } => {
                 let rem = (*lock_end_utc - now_utc).num_seconds();
                 (0..=IMMINENT_TRANSITION_SECS as i64).contains(&rem)
             }
+            LockType::Schedule { lock_end_utc, .. } => lock_end_utc.is_some_and(|end| {
+                let rem = (end - now_utc).num_seconds();
+                (0..=IMMINENT_TRANSITION_SECS as i64).contains(&rem)
+            }),
             LockType::Allowance {
                 daily_budget_secs,
                 used_today_secs,
@@ -246,6 +251,7 @@ impl AdminIpcClient {
                             }
                             IpcCommand::StartQuickLock {
                                 duration_secs,
+                                until_utc,
                                 name,
                                 domains,
                                 block_shorts,
@@ -256,11 +262,15 @@ impl AdminIpcClient {
                             } => {
                                 let res = send_action(AdminRequest::StartQuickLock {
                                     duration_secs,
+                                    until_utc,
                                     name,
                                     domains,
                                     block_shorts,
                                     block_home_feed,
+                                    block_search: None,
+                                    block_live: None,
                                     block_pip,
+                                    yt_channels: Vec::new(),
                                     unlock_method,
                                     block_taskmgr,
                                     allow_zero_extend_when_locked: false,
@@ -505,9 +515,30 @@ mod tests {
             true,
             LockType::Schedule {
                 windows: vec![],
-                lock_end_utc: now + chrono::Duration::seconds(9),
+                lock_end_utc: Some(now + chrono::Duration::seconds(9)),
             },
         )];
         assert_eq!(status_poll_flags(&sched, now), (true, true));
+
+        let mut until_st = empty_status(true);
+        until_st.blocks = vec![mk_block(
+            "until-soon",
+            true,
+            LockType::UntilDate {
+                lock_end_utc: now + chrono::Duration::seconds(5),
+            },
+        )];
+        assert_eq!(status_poll_flags(&until_st, now), (true, true));
+
+        let mut ongoing_st = empty_status(true);
+        ongoing_st.blocks = vec![mk_block(
+            "sched-ongoing",
+            true,
+            LockType::Schedule {
+                windows: vec![],
+                lock_end_utc: None,
+            },
+        )];
+        assert_eq!(status_poll_flags(&ongoing_st, now), (true, false));
     }
 }
