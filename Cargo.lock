@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "blocker-ctl"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "blocker-svc",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "blocker-nmh"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "shared",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "blocker-svc"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "hex",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "blocker-ui"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-channel",
  "blocker-svc",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "blocker-watchdog"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "shared",
  "windows-service",
@@ -5982,7 +5982,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "hex",

@@ -236,14 +236,19 @@ window.addEventListener("message", (event) => {
     currentIsLive = true;
   }
 
-  if (isValidChannelId(msg.channelId)) {
-    currentChannelId = msg.channelId;
-  }
+  const msgChannelId = isValidChannelId(msg.channelId) ? msg.channelId : null;
   const normHandle = normalizeHandle(msg.handle);
+  if (msgChannelId) {
+    if (currentChannelId && currentChannelId !== msgChannelId && !normHandle) {
+      currentHandle = null;
+    }
+    currentChannelId = msgChannelId;
+  }
   if (normHandle) {
     currentHandle = normHandle;
-    if (isValidChannelId(currentChannelId) && handleToChannelId[normHandle] !== currentChannelId) {
-      handleToChannelId[normHandle] = currentChannelId;
+    // Only cache handle->channelId when both came from the same message to prevent cross-channel poisoning
+    if (msgChannelId && handleToChannelId[normHandle] !== msgChannelId) {
+      handleToChannelId[normHandle] = msgChannelId;
       storageSet({ handleToChannelId });
     }
   }

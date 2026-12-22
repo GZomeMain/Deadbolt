@@ -111,10 +111,16 @@ type FlexyLike = HTMLElement & {
 
   function verifyCandidate(
     cand: ExtractedChannelInfo,
-    currentVideoId: string | null
+    currentVideoId: string | null,
+    requireVideoId = false
   ): { channelId: string | null; handle: string | null; isLive: boolean } | null {
-    if (currentVideoId && cand.videoId && cand.videoId !== currentVideoId) {
-      return null;
+    if (currentVideoId) {
+      if (cand.videoId && cand.videoId !== currentVideoId) {
+        return null;
+      }
+      if (requireVideoId && !cand.videoId) {
+        return null;
+      }
     }
     return { channelId: cand.channelId, handle: cand.handle, isLive: cand.isLive };
   }
@@ -242,12 +248,28 @@ type FlexyLike = HTMLElement & {
         (currentVideoId !== null && flexyAttrVid === currentVideoId);
 
       if (ownerDomTrusted) {
-        const selectors = [
-          '#owner a[href*="/channel/UC"]',
-          '#owner a[href*="/@"]',
-          '#channel-name a[href*="/channel/UC"]',
-          '#channel-name a[href*="/@"]',
-        ];
+        // Never use bare "#channel-name" — YouTube reuses that ID on sidebar recommendation
+        // cards, which causes a recommended video's @handle to be paired with the current video.
+        const selectors =
+          currentVideoId !== null
+            ? [
+                'ytd-watch-metadata #owner a[href*="/channel/UC"]',
+                'ytd-watch-metadata #owner a[href*="/@"]',
+                '#owner a[href*="/channel/UC"]',
+                '#owner a[href*="/@"]',
+                'ytd-watch-metadata #upload-info #channel-name a[href*="/channel/UC"]',
+                'ytd-watch-metadata #upload-info #channel-name a[href*="/@"]',
+                'ytd-video-owner-renderer #channel-name a[href*="/channel/UC"]',
+                'ytd-video-owner-renderer #channel-name a[href*="/@"]',
+              ]
+            : [
+                'ytd-c4-tabbed-header-renderer #channel-name a[href*="/channel/UC"]',
+                'ytd-c4-tabbed-header-renderer #channel-name a[href*="/@"]',
+                '#channel-header #channel-name a[href*="/channel/UC"]',
+                '#channel-header #channel-name a[href*="/@"]',
+                'yt-page-header-renderer a[href*="/channel/UC"]',
+                'yt-page-header-renderer a[href*="/@"]',
+              ];
         for (const sel of selectors) {
           const el = document.querySelector(sel);
           const href = el?.getAttribute("href");
@@ -288,8 +310,14 @@ type FlexyLike = HTMLElement & {
     }
 
     if (!acc.channelId || !acc.handle) {
-      mergeInfo(acc, verifyCandidate(extractChannelInfo(w.ytInitialPlayerResponse), currentVideoId));
-      mergeInfo(acc, verifyCandidate(extractChannelInfo(w.ytInitialData), currentVideoId));
+      mergeInfo(
+        acc,
+        verifyCandidate(extractChannelInfo(w.ytInitialPlayerResponse), currentVideoId, hasSpaNavigated)
+      );
+      mergeInfo(
+        acc,
+        verifyCandidate(extractChannelInfo(w.ytInitialData), currentVideoId, hasSpaNavigated)
+      );
     }
 
     if (!acc.channelId || !acc.handle) {
@@ -341,7 +369,11 @@ type FlexyLike = HTMLElement & {
     }
   }
 
-  function handleApiPayload(json: unknown, requestVideoId: string | null): void {
+  function handleApiPayload(
+    json: unknown,
+    requestVideoId: string | null,
+    apiUrl = ""
+  ): void {
     const info = extractChannelInfo(json);
     const payloadVideoId = info.videoId ?? requestVideoId;
     if (!info.channelId && !info.handle && !info.isLive) return;
@@ -352,9 +384,12 @@ type FlexyLike = HTMLElement & {
 
     const currentUrl = location.href;
     const currentVideoId = extractVideoIdFromUrl(currentUrl);
-    if (currentVideoId && payloadVideoId && payloadVideoId !== currentVideoId) {
-      // Stale API response for a previous video; cached by its own videoId, never applied here.
-      return;
+    if (currentVideoId) {
+      // Never apply /browse responses (feeds/sidebars/channel previews) or payloads without
+      // a matching videoId onto an active /watch, /shorts, /live, or /embed page.
+      if (apiUrl.includes("/youtubei/v1/browse") || payloadVideoId !== currentVideoId) {
+        return;
+      }
     }
 
     if (info.channelId) {
@@ -396,7 +431,7 @@ type FlexyLike = HTMLElement & {
           const clone = resp.clone();
           clone
             .json()
-            .then((json) => handleApiPayload(json, reqVideoId))
+            .then((json) => handleApiPayload(json, reqVideoId, urlStr))
             .catch(() => {});
         } catch {
           // Ignore clone errors
@@ -436,13 +471,13 @@ type FlexyLike = HTMLElement & {
         this.addEventListener("load", () => {
           try {
             if (this.responseType === "json" && this.response && typeof this.response === "object") {
-              handleApiPayload(this.response, reqVideoId);
+              handleApiPayload(this.response, reqVideoId, urlStr);
             } else if (
               (this.responseType === "" || this.responseType === "text") &&
               typeof this.responseText === "string" &&
               this.responseText.startsWith("{")
             ) {
-              handleApiPayload(JSON.parse(this.responseText), reqVideoId);
+              handleApiPayload(JSON.parse(this.responseText), reqVideoId, urlStr);
             }
           } catch {
             // Ignore parse errors

@@ -1094,3 +1094,199 @@ test("YouTube hardening: trailing dots, /c/ & /user/ classification, pageHeaderR
   scheduledCb();
   assert.match(blockedReason, /on shorts$/);
 });
+
+test("Cross-channel handle pollution regression: /browse without videoId, bare #channel-name, and split messages cannot block an unrelated /watch tab", async () => {
+  const ytMainCode = fs.readFileSync(path.join(distDir, "chromium-mv2", "yt-main.js"), "utf8");
+  const ytIsoCode = fs.readFileSync(path.join(distDir, "chromium-mv2", "yt-isolated.js"), "utf8");
+
+  const listeners = new Map();
+  const addListener = (map, type, fn) => {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+  };
+  const dispatch = (map, type, eventObj) => {
+    for (const fn of map.get(type) ?? []) {
+      fn(eventObj);
+    }
+  };
+
+  class MockElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map();
+      this.children = [];
+      this.id = "";
+      this.textContent = "";
+      this.src = "";
+      this.async = true;
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    hasAttribute(k) { return this.attrs.has(k); }
+    appendChild(child) {
+      this.children.push(child);
+      if (child.id) elementsById.set(child.id, child);
+      return child;
+    }
+    prepend(child) {
+      this.children.unshift(child);
+      if (child.id) elementsById.set(child.id, child);
+      return child;
+    }
+    remove() {}
+    addEventListener() {}
+  }
+
+  const elementsById = new Map();
+  const replaceCalls = [];
+  const storageState = {
+    activeRule: {
+      locked: true,
+      locked_until_utc: "2026-12-31T00:00:00Z",
+      remaining_monotonic_secs: 3600,
+      blocked_exes: [],
+      blocked_window_titles: [],
+      youtube: {
+        mode: "blocklist",
+        channel_ids: ["UC_blocked_channel_999999"],
+        handles: ["@blockedsidebar"],
+        block_home_feed: false,
+        block_shorts: true,
+        block_search: false,
+        block_embeds: false,
+      },
+    },
+    handleToChannelId: {},
+  };
+
+  const docEl = new MockElement("html");
+  const headEl = new MockElement("head");
+  const locationObj = {
+    href: "https://www.youtube.com/watch?v=innocentVid1",
+    origin: "https://www.youtube.com",
+    replace(url) { replaceCalls.push(url); },
+  };
+
+  let fetchResponder = async () => ({
+    clone() {
+      return {
+        async json() { return {}; },
+      };
+    },
+  });
+
+  const docObj = {
+    head: headEl,
+    documentElement: docEl,
+    createElement(tag) { return new MockElement(tag); },
+    getElementById(id) { return elementsById.get(id) ?? null; },
+    querySelector(sel) {
+      // Simulate sidebar recommendation card having bare #channel-name with a blocked @handle
+      if (sel === '#channel-name a[href*="/@"]') {
+        return { getAttribute: () => "/@blockedsidebar" };
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let vmCtx = null;
+  const sandbox = {
+    URL,
+    HTMLVideoElement: class extends MockElement {},
+    location: locationObj,
+    history: { pushState() {}, replaceState() {} },
+    document: docObj,
+    fetch: (input, init) => fetchResponder(input, init),
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    addEventListener(type, fn) { addListener(listeners, type, fn); },
+    postMessage(data) { dispatch(listeners, "message", { source: vmCtx, data }); },
+    ytInitialPlayerResponse: {
+      videoDetails: {
+        videoId: "innocentVid1",
+        channelId: "UC_innocent_channel_123456",
+        author: "Innocent Channel",
+      },
+    },
+    chrome: {
+      runtime: {
+        getManifest: () => ({ manifest_version: 2 }),
+        getURL: (p) => `chrome-extension://test/${p}`,
+      },
+      storage: {
+        local: {
+          get(keys, cb) {
+            const out = {};
+            for (const k of keys) out[k] = storageState[k];
+            cb(out);
+          },
+          set(items, cb) {
+            Object.assign(storageState, items);
+            if (cb) cb();
+          },
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.top = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vmCtx = vm.runInContext("window", ctx);
+  vm.runInContext(ytIsoCode, ctx);
+  vm.runInContext(ytMainCode, ctx);
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Innocent video must NOT be blocked by bare #channel-name sidebar handle
+  assert.equal(replaceCalls.length, 0);
+  assert.equal(docEl.getAttribute("data-deadbolt-pending"), null);
+  assert.equal(storageState.handleToChannelId["@blockedsidebar"], undefined);
+
+  // /youtubei/v1/browse payload carrying a blocked handle & channel without videoId must be ignored
+  fetchResponder = async () => ({
+    clone() {
+      return {
+        async json() {
+          return {
+            metadata: {
+              channelMetadataRenderer: {
+                externalId: "UC_blocked_channel_999999",
+                vanityChannelUrl: "https://www.youtube.com/@blockedsidebar",
+              },
+            },
+          };
+        },
+      };
+    },
+  });
+  await sandbox.fetch("https://www.youtube.com/youtubei/v1/browse", {
+    method: "POST",
+    body: JSON.stringify({ browseId: "UC_blocked_channel_999999" }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(replaceCalls.length, 0);
+
+  // /youtubei/v1/next payload with NO videoId must also be ignored on a /watch page
+  await sandbox.fetch("https://www.youtube.com/youtubei/v1/next", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(replaceCalls.length, 0);
+
+  // A separate message with handle only (channelId: null) must NOT poison handleToChannelId
+  sandbox.postMessage({
+    source: "deadbolt-main",
+    event: "api",
+    url: locationObj.href,
+    videoId: "innocentVid1",
+    channelId: null,
+    handle: "@someotherhandle",
+  });
+  assert.equal(storageState.handleToChannelId["@someotherhandle"], undefined);
+});
