@@ -41,16 +41,18 @@ impl DeadboltRoot {
             .child(
                 v_flex()
                     .w_full()
-                    .p_5()
-                    .gap_4()
-                    // Header
+                    .items_center()
+                    .px_6()
+                    .py_5()
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(widgets::section_label("BROWSERS & HEARTBEAT MONITOR"))
-                            .child(
+                            .max_w(px(1240.0))
+                            .gap_4()
+                            // Unified Page Header
+                            .child(widgets::page_header(
+                                "Browsers",
+                                "Extension heartbeat status, Native Messaging Host readiness, and setup guides.",
                                 Button::new("browsers-rescan-btn")
                                     .small()
                                     .icon(
@@ -74,75 +76,71 @@ impl DeadboltRoot {
                                         );
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    // Collapsible Extension Setup Banner
-                    .child(self.render_extension_setup_banner(cx))
-                    // Installed & Active Section
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_2p5()
+                            ))
+                            // Collapsible Extension Setup Banner
+                            .child(self.render_extension_setup_banner(cx))
+                            // Installed & Active Section
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(widgets::section_label("INSTALLED & ACTIVE"))
-                                    .child(widgets::status_tag(
-                                        self.installed_browsers.len().to_string(),
-                                        theme::emerald(),
-                                    )),
-                            )
-                            .child(if self.installed_browsers.is_empty() {
-                                widgets::card()
-                                    .p_4()
+                                v_flex()
+                                    .w_full()
+                                    .gap_2p5()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child("No supported browsers detected on this machine."),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(widgets::section_label("INSTALLED & ACTIVE"))
+                                            .child(widgets::status_tag(
+                                                self.installed_browsers.len().to_string(),
+                                                theme::emerald(),
+                                            )),
                                     )
-                                    .into_any_element()
-                            } else {
-                                let cards: Vec<_> = self
-                                    .installed_browsers
-                                    .iter()
-                                    .map(|b| {
-                                        let hb = heartbeats.iter().find(|h| {
-                                            h.browser_exe.eq_ignore_ascii_case(&b.exe)
-                                        });
-                                        let nmh = self
-                                            .diagnostics
-                                            .nmh_checks
-                                            .get(&b.exe.to_ascii_lowercase());
-                                        let is_locked = self
-                                            .service_status
-                                            .as_ref()
-                                            .map(|s| s.locked || s.fail_closed_tamper)
-                                            .unwrap_or(false);
-                                        self.render_installed_browser_card(b, hb, nmh, is_locked)
-                                    })
-                                    .collect();
+                                    .child(if self.installed_browsers.is_empty() {
+                                        widgets::empty_state(
+                                            "icons/globe.svg",
+                                            "No supported browsers detected",
+                                            "Install a supported Chromium or Gecko browser, then click Rescan.",
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        let cards: Vec<_> = self
+                                            .installed_browsers
+                                            .iter()
+                                            .map(|b| {
+                                                let hb = heartbeats.iter().find(|h| {
+                                                    h.browser_exe.eq_ignore_ascii_case(&b.exe)
+                                                });
+                                                let nmh = self
+                                                    .diagnostics
+                                                    .nmh_checks
+                                                    .get(&b.exe.to_ascii_lowercase());
+                                                let is_locked = self
+                                                    .service_status
+                                                    .as_ref()
+                                                    .map(|s| s.locked || s.fail_closed_tamper)
+                                                    .unwrap_or(false);
+                                                self.render_installed_browser_card(b, hb, nmh, is_locked)
+                                            })
+                                            .collect();
 
-                                if wide {
-                                    div()
-                                        .w_full()
-                                        .grid()
-                                        .grid_cols(2)
-                                        .gap_3()
-                                        .children(cards)
-                                        .into_any_element()
-                                } else {
-                                    v_flex()
-                                        .w_full()
-                                        .gap_3()
-                                        .children(cards)
-                                        .into_any_element()
-                                }
-                            }),
-                    )
-                    // Compact Collapsed-by-Default Not Installed Section
-                    .when(!uninstalled.is_empty(), |col| {
+                                        if wide {
+                                            div()
+                                                .w_full()
+                                                .grid()
+                                                .grid_cols(2)
+                                                .gap_3()
+                                                .children(cards)
+                                                .into_any_element()
+                                        } else {
+                                            v_flex()
+                                                .w_full()
+                                                .gap_3()
+                                                .children(cards)
+                                                .into_any_element()
+                                        }
+                                    }),
+                            )
+                            // Compact Collapsed-by-Default Not Installed Section
+                            .when(!uninstalled.is_empty(), |col| {
                         let anim_id = ElementId::Name(
                             format!("uninstalled-grid-{}", self.uninstalled_anim_gen).into(),
                         );
@@ -239,6 +237,7 @@ impl DeadboltRoot {
                                 }),
                         )
                     }),
+                    ),
             )
     }
 

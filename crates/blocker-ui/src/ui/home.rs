@@ -51,7 +51,7 @@ impl DeadboltRoot {
 
         let right_col = v_flex()
             .gap_4()
-            .when(wide, |this| this.w(px(340.0)).flex_shrink_0())
+            .when(wide, |this| this.w(px(364.0)).flex_shrink_0())
             .when(!wide, |this| this.w_full())
             .child(self.render_quick_lock_card(&active_blocks, cx))
             .child(self.render_system_status_card(cx));
@@ -63,24 +63,31 @@ impl DeadboltRoot {
             .child(
                 v_flex()
                     .w_full()
-                    .p_5()
-                    .gap_4()
-                    .child(if wide {
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap_4()
-                            .child(left_col)
-                            .child(right_col)
-                            .into_any_element()
-                    } else {
+                    .items_center()
+                    .px_6()
+                    .py_5()
+                    .child(
                         v_flex()
                             .w_full()
+                            .max_w(px(1240.0))
                             .gap_4()
-                            .child(left_col)
-                            .child(right_col)
-                            .into_any_element()
-                    }),
+                            .child(if wide {
+                                h_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .gap_5()
+                                    .child(left_col)
+                                    .child(right_col)
+                                    .into_any_element()
+                            } else {
+                                v_flex()
+                                    .w_full()
+                                    .gap_4()
+                                    .child(left_col)
+                                    .child(right_col)
+                                    .into_any_element()
+                            }),
+                    ),
             )
     }
 
@@ -92,40 +99,43 @@ impl DeadboltRoot {
     ) -> impl IntoElement {
         if active_blocks.is_empty() {
             return widgets::card()
-                .px_4()
-                .py_3p5()
+                .p_5()
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
+                        .gap_4()
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap_2p5()
+                                .gap_3()
+                                .min_w_0()
                                 .child(
                                     div()
-                                        .size(px(28.0))
-                                        .rounded(px(7.0))
-                                        .bg(theme::bg_control())
+                                        .size(px(36.0))
+                                        .rounded(px(9.0))
+                                        .bg(theme::with_alpha(theme::emerald(), 0.12))
                                         .border_1()
-                                        .border_color(theme::border_subtle())
+                                        .border_color(theme::with_alpha(theme::emerald(), 0.28))
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .flex_shrink_0()
                                         .child(
                                             Icon::default()
                                                 .path("icons/shield-check.svg")
-                                                .size(px(15.0))
+                                                .size(px(17.0))
                                                 .text_color(theme::emerald()),
                                         ),
                                 )
                                 .child(
                                     v_flex()
-                                        .gap(px(1.0))
+                                        .gap_0p5()
+                                        .min_w_0()
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_base()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(theme::text_primary())
                                                 .child("No active locks"),
@@ -134,11 +144,11 @@ impl DeadboltRoot {
                                             div()
                                                 .text_xs()
                                                 .text_color(theme::text_secondary())
-                                                .child("Arm a saved profile or start a Quick Lock to enforce rules."),
+                                                .child("Start a saved profile below or arm a Quick Lock on the right."),
                                         ),
                                 ),
                         )
-                        .child(widgets::status_tag("IDLE", theme::text_muted())),
+                        .child(widgets::status_tag("IDLE", theme::emerald())),
                 )
                 .into_any_element();
         }
@@ -311,8 +321,8 @@ impl DeadboltRoot {
                             .child(
                                 div()
                                     .font_family(theme::font_mono())
-                                    .text_size(px(36.0))
-                                    .line_height(px(40.0))
+                                    .text_size(px(40.0))
+                                    .line_height(px(44.0))
                                     .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(theme::text_primary())
                                     .child(if rem > 0 {
@@ -340,7 +350,7 @@ impl DeadboltRoot {
                     .child(
                         div()
                             .text_xs()
-                            .font_family(theme::font_mono())
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(theme::text_muted())
                             .child(if active_blocks.len() == 1 {
                                 active_blocks[0].name.clone()
@@ -354,7 +364,7 @@ impl DeadboltRoot {
                 Progress::new("hero-lock-progress")
                     .value(hero_frac * 100.0)
                     .color(hero_accent)
-                    .h(px(6.0)),
+                    .h(px(5.0)),
             )
             // Individual active lock rows (legal actions only: Extend & Unlock)
             .child(
@@ -607,66 +617,43 @@ impl DeadboltRoot {
                 )
             })
             .when(has_browser_profile && !self.has_verified_browser_heartbeat(), |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(theme::with_alpha(theme::amber(), 0.10))
-                        .border_1()
-                        .border_color(theme::with_alpha(theme::amber(), 0.35))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Icon::default()
-                                        .path("icons/triangle-alert.svg")
-                                        .size(px(14.0))
-                                        .text_color(theme::amber()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(theme::amber())
-                                        .child("Browser extension not connected"),
-                                ),
-                        )
-                        .child(
-                            Button::new("saved-blocks-browsers-btn")
-                                .xsmall()
-                                .label("Browsers")
-                                .on_click(cx.listener(|root, _, _, cx| {
-                                    root.switch_view(NavView::Browsers, cx);
-                                })),
-                        ),
-                )
+                this.child(widgets::callout_banner(
+                    theme::amber(),
+                    "icons/triangle-alert.svg",
+                    "Browser extension not connected",
+                    None,
+                    Some(
+                        Button::new("saved-blocks-browsers-btn")
+                            .xsmall()
+                            .label("Open Browsers")
+                            .on_click(cx.listener(|root, _, _, cx| {
+                                root.switch_view(NavView::Browsers, cx);
+                            }))
+                            .into_any_element(),
+                    ),
+                ))
             })
             .child(if !has_inactive && no_active_blocks {
-                div()
-                    .py_4()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("No saved blocks yet. Create one in the Blocks tab or start a Quick Lock.")
-                    .into_any_element()
+                widgets::empty_state(
+                    "icons/layers.svg",
+                    "No saved blocks yet",
+                    "Create a reusable profile in the Blocks tab or start a Quick Lock.",
+                )
+                .into_any_element()
             } else if !has_inactive {
-                div()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("All saved blocks are currently active.")
-                    .into_any_element()
+                widgets::empty_state(
+                    "icons/shield-check.svg",
+                    "All saved blocks are active",
+                    "Manage rules or create additional profiles in the Blocks tab.",
+                )
+                .into_any_element()
             } else if filtered.is_empty() {
-                div()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("No matching blocks.")
-                    .into_any_element()
+                widgets::empty_state(
+                    "icons/search.svg",
+                    "No matching blocks",
+                    "Try a different search term or clear the filter.",
+                )
+                .into_any_element()
             } else {
                 v_flex()
                     .w_full()
@@ -890,10 +877,10 @@ impl DeadboltRoot {
                     h_flex()
                         .w_full()
                         .items_center()
+                        .justify_between()
                         .gap_2()
-                        .flex_wrap()
                         .child(
-                            widgets::segmented_track().children(
+                            widgets::segmented_track().flex_1().children(
                                 [(15u64, "15m"), (30, "30m"), (60, "1h"), (120, "2h")]
                                     .into_iter()
                                     .map(|(mins, lbl)| {
@@ -904,6 +891,7 @@ impl DeadboltRoot {
                                             selected,
                                             true,
                                         )
+                                        .flex_1()
                                         .on_click(cx.listener(move |root, _, window, cx| {
                                             root.quick_mins = mins;
                                             root.quick_mins_input.update(cx, |s, cx| {
@@ -919,9 +907,10 @@ impl DeadboltRoot {
                             h_flex()
                                 .items_center()
                                 .gap_1p5()
+                                .flex_shrink_0()
                                 .child(
                                     div()
-                                        .w(px(58.0))
+                                        .w(px(56.0))
                                         .child(Input::new(&self.quick_mins_input).small()),
                                 )
                                 .child(
@@ -1295,12 +1284,13 @@ impl DeadboltRoot {
 
         widgets::card()
             .p_5()
-            .gap_3()
+            .gap_2()
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
+                    .pb_1()
                     .child(widgets::section_label("SYSTEM"))
                     .child(
                         Button::new("sys-browsers-link")
@@ -1312,39 +1302,32 @@ impl DeadboltRoot {
                     ),
             )
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .children([
+                v_flex().w_full().children(
+                    [
                         ("sys-svc", "Service", svc_val.to_string(), svc_col, svc_pulse),
                         ("sys-clk", "Clock Guard", clk_val.to_string(), clk_col, clk_pulse),
                         ("sys-ext", "Extensions", ext_val, ext_col, ext_pulse),
-                    ].into_iter().map(|(id, key, val, col, pulse)| {
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .py_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(key),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(widgets::pulse_dot(id, col, pulse))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(col)
-                                            .child(val),
-                                    ),
-                            )
-                    })),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (id, key, val, col, pulse))| {
+                        widgets::key_value_row(
+                            key,
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(widgets::pulse_dot(id, col, pulse))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(col)
+                                        .child(val),
+                                ),
+                            idx > 0,
+                        )
+                    }),
+                ),
             )
     }
 }

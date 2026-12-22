@@ -207,10 +207,10 @@ impl DeadboltRoot {
                                                     Some(
                                                         h_flex()
                                                             .w_full()
-                                                            .h(px(30.0))
+                                                            .h(px(34.0))
                                                             .items_center()
                                                             .justify_between()
-                                                            .px_2()
+                                                            .px_2p5()
                                                             .pr_4()
                                                             .rounded(px(6.0))
                                                             .hover(|s| {
@@ -401,16 +401,18 @@ impl DeadboltRoot {
                         })),
                 )
             })
-            // Side-by-side Window Titles & Allowed Browsers cards
+            // Side-by-side Window Titles & Allowed Browsers cards (responsive wrap)
             .child(
                 h_flex()
                     .w_full()
                     .items_start()
                     .gap_3()
+                    .flex_wrap()
                     // Window Titles card
                     .child(
                         widgets::inset_row()
                             .flex_1()
+                            .min_w(px(260.0))
                             .p_3p5()
                             .child(
                                 v_flex()
@@ -514,6 +516,7 @@ impl DeadboltRoot {
                     .child(
                         widgets::inset_row()
                             .flex_1()
+                            .min_w(px(260.0))
                             .p_3p5()
                             .child(
                                 v_flex()

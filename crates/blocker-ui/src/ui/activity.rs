@@ -46,16 +46,18 @@ impl DeadboltRoot {
             .child(
                 v_flex()
                     .w_full()
-                    .p_5()
-                    .gap_4()
-                    // Header
+                    .items_center()
+                    .px_6()
+                    .py_5()
                     .child(
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(widgets::section_label("ACTIVITY & ENFORCEMENT LOG"))
-                            .child(
+                            .max_w(px(1240.0))
+                            .gap_4()
+                            // Unified Page Header
+                            .child(widgets::page_header(
+                                "Activity",
+                                "Enforcement events, process terminations, and dry-run rule testing.",
                                 Button::new("activity-refresh-btn")
                                     .small()
                                     .icon(
@@ -69,28 +71,28 @@ impl DeadboltRoot {
                                         root.refresh_diagnostics();
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    // Top 4 KPI Cards
-                    .child(self.render_kpi_grid(
-                        wide,
-                        total_events,
-                        kills_count,
-                        windows_count,
-                        bursts.len(),
-                        (svc_lbl, svc_tone),
-                        (wd_lbl, wd_tone),
-                        protection_healthy,
-                    ))
-                    // Recent Activity Card (grouped bursts + filters + search)
-                    .child(self.render_recent_activity_card(
-                        bursts,
-                        filtered_count,
-                        total_events,
-                        cx,
-                    ))
-                    // Collapsible Rule Tester (Dry-Run) Drawer
-                    .child(self.render_rule_tester_drawer(cx)),
+                            ))
+                            // Top 4 KPI Cards
+                            .child(self.render_kpi_grid(
+                                wide,
+                                total_events,
+                                kills_count,
+                                windows_count,
+                                bursts.len(),
+                                (svc_lbl, svc_tone),
+                                (wd_lbl, wd_tone),
+                                protection_healthy,
+                            ))
+                            // Recent Activity Card (grouped bursts + filters + search)
+                            .child(self.render_recent_activity_card(
+                                bursts,
+                                filtered_count,
+                                total_events,
+                                cx,
+                            ))
+                            // Collapsible Rule Tester (Dry-Run) Drawer
+                            .child(self.render_rule_tester_drawer(cx)),
+                    ),
             )
     }
 
@@ -139,7 +141,8 @@ impl DeadboltRoot {
                 )
                 .child(
                     div()
-                        .text_xl()
+                        .text_size(px(28.0))
+                        .line_height(px(32.0))
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .font_family(theme::font_mono())
                         .text_color(theme::text_primary())
@@ -345,19 +348,20 @@ impl DeadboltRoot {
                 )
             })
             .child(if bursts.is_empty() {
-                widgets::inset_row()
-                    .p_5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(if total_events == 0 {
-                                "No blocked events recorded yet. Enforcement actions will appear here."
-                            } else {
-                                "No activity entries match your current filter or search."
-                            }),
-                    )
-                    .into_any_element()
+                widgets::empty_state(
+                    "icons/activity.svg",
+                    if total_events == 0 {
+                        "No blocked events recorded yet"
+                    } else {
+                        "No matching activity entries"
+                    },
+                    if total_events == 0 {
+                        "Process terminations and closed windows will appear here as rules enforce."
+                    } else {
+                        "Try switching filters or clearing the search box."
+                    },
+                )
+                .into_any_element()
             } else {
                 let shown_count = bursts.len().min(self.activity_display_limit);
                 let remaining_groups = bursts.len().saturating_sub(shown_count);
@@ -402,16 +406,27 @@ impl DeadboltRoot {
 
                         v_flex()
                             .w_full()
+                            .relative()
                             .rounded(px(8.0))
                             .bg(theme::bg_control())
                             .border_1()
-                            .border_color(theme::border_subtle())
+                            .border_color(theme::border_hairline())
                             .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(3.0))
+                                    .bg(tone_color),
+                            )
                             .child(
                                 div()
                                     .id(ElementId::Name(format!("act-grp-{}", group.key).into()))
                                     .w_full()
-                                    .px_3p5()
+                                    .pl_4()
+                                    .pr_3p5()
                                     .py_2p5()
                                     .when(is_burst, |d| {
                                         d.cursor_pointer()
@@ -433,77 +448,71 @@ impl DeadboltRoot {
                                             .justify_between()
                                             .gap_3()
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_2p5()
+                                                v_flex()
+                                                    .gap_0p5()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(widgets::status_tag(action_lbl, tone_color))
-                                                    .when(is_burst, |r| {
-                                                        r.child(widgets::status_tag(
-                                                            format!("{count}x"),
-                                                            theme::accent(),
-                                                        ))
-                                                    })
                                                     .child(
-                                                        v_flex()
-                                                            .gap_0p5()
-                                                            .flex_1()
-                                                            .min_w_0()
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .flex_wrap()
                                                             .child(
-                                                                h_flex()
-                                                                    .items_center()
-                                                                    .gap_2()
-                                                                    .child(
-                                                                        div()
-                                                                            .text_sm()
-                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                            .text_color(theme::text_primary())
-                                                                            .child(app_name),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .font_family(theme::font_mono())
-                                                                            .text_color(theme::text_muted())
-                                                                            .child(first.exe.clone()),
-                                                                    )
-                                                                    .when(!is_burst, |r| {
-                                                                        r.child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .font_family(theme::font_mono())
-                                                                                .text_color(theme::text_muted())
-                                                                                .child(format!("PID {}", first.pid)),
-                                                                        )
-                                                                    }),
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(theme::text_primary())
+                                                                    .child(app_name),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .text_xs()
-                                                                    .text_color(theme::text_secondary())
-                                                                    .truncate()
-                                                                    .child(reason_text),
+                                                                    .font_family(theme::font_mono())
+                                                                    .text_color(theme::text_muted())
+                                                                    .child(first.exe.clone()),
                                                             )
-                                                            .when_some(
-                                                                first.title.clone().filter(|t| !t.trim().is_empty()),
-                                                                |col, title| {
-                                                                    col.child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .text_color(theme::text_muted())
-                                                                            .truncate()
-                                                                            .child(format!("Window: {title}")),
-                                                                    )
-                                                                },
-                                                            ),
+                                                            .when(!is_burst, |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_family(theme::font_mono())
+                                                                        .text_color(theme::text_muted())
+                                                                        .child(format!("PID {}", first.pid)),
+                                                                )
+                                                            })
+                                                            .when(is_burst, |r| {
+                                                                r.child(widgets::status_tag(
+                                                                    format!("{count}x"),
+                                                                    theme::accent(),
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .truncate()
+                                                            .child(reason_text),
+                                                    )
+                                                    .when_some(
+                                                        first.title.clone().filter(|t| !t.trim().is_empty()),
+                                                        |col, title| {
+                                                            col.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(theme::text_muted())
+                                                                    .truncate()
+                                                                    .child(format!("Window: {title}")),
+                                                            )
+                                                        },
                                                     ),
                                             )
                                             .child(
                                                 h_flex()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .gap_2p5()
                                                     .flex_shrink_0()
+                                                    .child(widgets::status_tag(action_lbl, tone_color))
                                                     .child(
                                                         div()
                                                             .text_xs()

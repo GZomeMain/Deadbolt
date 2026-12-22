@@ -228,7 +228,7 @@ impl DeadboltRoot {
                         }
                     }),
             )
-            .child(if yt.channel_ids.is_empty() {
+            .child(if yt.channel_ids.is_empty() && yt.handles.is_empty() {
                 widgets::inset_row()
                     .p_3()
                     .child(
@@ -292,6 +292,60 @@ impl DeadboltRoot {
                                                     .text_xs()
                                                     .text_color(theme::text_muted())
                                                     .child(ch.clone()),
+                                            ),
+                                    )
+                                    .child(if !can_rm {
+                                        btn.tooltip(LOCKED_TOOLTIP)
+                                    } else {
+                                        btn
+                                    }),
+                            )
+                    }))
+                    .children(yt.handles.iter().map(|h| {
+                        let can_rm = UiImmutabilityGuards::can_remove_yt_handle(
+                            locked,
+                            existing_rule,
+                            h,
+                        );
+                        let h_rm = h.clone();
+                        let btn = Button::new(ElementId::Name(format!("rm-yt-handle-{h}").into()))
+                            .ghost()
+                            .xsmall()
+                            .disabled(!can_rm)
+                            .icon(Icon::default().path("icons/x.svg").size(px(12.0)))
+                            .on_click(cx.listener(move |root, _, _, cx| {
+                                if let Some(ed) = &mut root.editor {
+                                    if let Some(y) = &mut ed.profile.rule.youtube {
+                                        y.handles.retain(|x| !x.eq_ignore_ascii_case(&h_rm));
+                                        cx.notify();
+                                    }
+                                }
+                            }));
+
+                        widgets::inset_row()
+                            .px_3()
+                            .py_2()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child("Channel Handle"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::font_mono())
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(h.clone()),
                                             ),
                                     )
                                     .child(if !can_rm {

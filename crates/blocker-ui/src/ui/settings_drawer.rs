@@ -309,32 +309,42 @@ impl DeadboltRoot {
                                                 .child(widgets::section_label("SYSTEM"))
                                                 .child(
                                                     widgets::inset_row()
-                                                        .p_3()
+                                                        .px_3p5()
+                                                        .py_1()
                                                         .child(
-                                                            h_flex()
+                                                            v_flex()
                                                                 .w_full()
-                                                                .items_center()
-                                                                .gap_1p5()
-                                                                .flex_wrap()
-                                                                .child(widgets::status_tag(
-                                                                    format!("Service: {svc_lbl}"),
-                                                                    theme::tone_hsla(svc_tone),
+                                                                .child(widgets::key_value_row(
+                                                                    "BlockerSvc",
+                                                                    widgets::status_tag(
+                                                                        svc_lbl,
+                                                                        theme::tone_hsla(svc_tone),
+                                                                    ),
+                                                                    false,
                                                                 ))
-                                                                .child(widgets::status_tag(
-                                                                    format!("Watchdog: {wd_lbl}"),
-                                                                    theme::tone_hsla(wd_tone),
+                                                                .child(widgets::key_value_row(
+                                                                    "Watchdog",
+                                                                    widgets::status_tag(
+                                                                        wd_lbl,
+                                                                        theme::tone_hsla(wd_tone),
+                                                                    ),
+                                                                    true,
                                                                 ))
-                                                                .child(widgets::status_tag(
-                                                                    if pipe_ok {
-                                                                        "Pipe: Connected"
-                                                                    } else {
-                                                                        "Pipe: Offline"
-                                                                    },
-                                                                    if pipe_ok {
-                                                                        theme::emerald()
-                                                                    } else {
-                                                                        theme::crimson()
-                                                                    },
+                                                                .child(widgets::key_value_row(
+                                                                    "Admin Pipe",
+                                                                    widgets::status_tag(
+                                                                        if pipe_ok {
+                                                                            "Connected"
+                                                                        } else {
+                                                                            "Offline"
+                                                                        },
+                                                                        if pipe_ok {
+                                                                            theme::emerald()
+                                                                        } else {
+                                                                            theme::crimson()
+                                                                        },
+                                                                    ),
+                                                                    true,
                                                                 )),
                                                         ),
                                                 ),

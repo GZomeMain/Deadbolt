@@ -134,7 +134,21 @@ impl DeadboltRoot {
                                                 .child(*title),
                                         )
                                         .when(selected, |r| {
-                                            r.child(widgets::status_tag("SELECTED", accent_c))
+                                            r.child(
+                                                div()
+                                                    .size(px(18.0))
+                                                    .rounded_full()
+                                                    .bg(theme::with_alpha(accent_c, 0.22))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        gpui_kit::component::Icon::default()
+                                                            .path("icons/check.svg")
+                                                            .size(px(11.0))
+                                                            .text_color(accent_c),
+                                                    ),
+                                            )
                                         }),
                                 )
                                 .child(

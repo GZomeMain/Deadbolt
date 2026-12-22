@@ -47,13 +47,13 @@ impl DeadboltRoot {
                             .py_2p5()
                             .rounded(px(8.0))
                             .bg(if selected {
-                                theme::bg_control()
+                                theme::accent_soft()
                             } else {
                                 theme::bg_card()
                             })
                             .border_1()
                             .border_color(if selected {
-                                theme::accent()
+                                theme::with_alpha(theme::accent(), 0.65)
                             } else {
                                 theme::border_hairline()
                             })

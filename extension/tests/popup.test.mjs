@@ -241,15 +241,15 @@ test("buildNmhClientCommand maps start/quick-lock and enforces security invarian
   }
 });
 
-test("popup.html, popup.css & blocked.css use Deadbolt warm carbon/vermilion palette and expose no unlock controls", () => {
+test("popup.html, popup.css & blocked.css use Deadbolt Graphite Vault/vermilion palette and expose no unlock controls", () => {
   const html = fs.readFileSync(path.join(srcDir, "popup.html"), "utf8");
   const css = fs.readFileSync(path.join(srcDir, "popup.css"), "utf8");
   const blockedHtml = fs.readFileSync(path.join(srcDir, "blocked.html"), "utf8");
   const blockedCss = fs.readFileSync(path.join(srcDir, "blocked.css"), "utf8");
-  assert.match(css, /#141412/i);
-  assert.match(css, /#e85d2a/i);
-  assert.match(blockedCss, /#0c0c0b/i);
-  assert.match(blockedCss, /#e85d2a/i);
+  assert.match(css, /#121318/i);
+  assert.match(css, /#f06430/i);
+  assert.match(blockedCss, /#0a0b0e/i);
+  assert.match(blockedCss, /#f06430/i);
   assert.match(html, /popup\.css/);
   assert.match(html, /popup\.js/);
   assert.doesNotMatch(html, /\b(unlock|pause|disable|delete)\b/i);

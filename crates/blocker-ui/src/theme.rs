@@ -4,30 +4,38 @@ use gpui_kit::{hsla, px, rgb, rgba, App, Hsla, Pixels, SharedString, Window};
 use crate::core::actions::SemanticTone;
 use crate::core::prefs::normalize_zoom;
 
-// 3-Tier Dark Surface System
-pub const COLOR_CANVAS: u32 = 0x0B0B0D;
-pub const COLOR_CARD: u32 = 0x141418;
-pub const COLOR_CONTROL: u32 = 0x1C1C22;
-pub const COLOR_CONTROL_HOVER: u32 = 0x25252E;
+// 3-Tier "Graphite Vault" Dark Surface System (unified with extension UI)
+pub const COLOR_CANVAS: u32 = 0x0A0B0E;
+pub const COLOR_CARD: u32 = 0x121318;
+pub const COLOR_CONTROL: u32 = 0x1A1C23;
+pub const COLOR_CONTROL_HOVER: u32 = 0x23262F;
+pub const COLOR_CONTROL_ACTIVE: u32 = 0x2B2F3A;
 
-// 1px Hairline Borders & Top-Edge Highlight
-pub const COLOR_BORDER_HAIRLINE: u32 = 0x24242C;
-pub const COLOR_BORDER_SUBTLE: u32 = 0x2E2E38;
-pub const COLOR_TOP_HIGHLIGHT: u32 = 0xFFFFFF0F; // rgba(255, 255, 255, 0.06)
+// 1px Hairline Borders & Top-Edge Specular Highlight
+pub const COLOR_BORDER_HAIRLINE: u32 = 0x252832;
+pub const COLOR_BORDER_SUBTLE: u32 = 0x323644;
+pub const COLOR_TOP_HIGHLIGHT: u32 = 0xFFFFFF0D; // rgba(255, 255, 255, 0.05)
 
-// Typography Colors
-pub const COLOR_TEXT_PRIMARY: u32 = 0xF2F2F5;
-pub const COLOR_TEXT_SECONDARY: u32 = 0xA0A0AC;
-pub const COLOR_TEXT_MUTED: u32 = 0x6B6B78;
+// Typography Colors (all verified WCAG AA >= 5.5:1 across all 3 surface tiers)
+pub const COLOR_TEXT_PRIMARY: u32 = 0xF3F4F6;
+pub const COLOR_TEXT_SECONDARY: u32 = 0xB4B8C4;
+pub const COLOR_TEXT_MUTED: u32 = 0x8E93A4;
 
 // Brand & Semantic Status Tokens
-pub const COLOR_ACCENT: u32 = 0xF05A28;
-pub const COLOR_ACCENT_HOVER: u32 = 0xFF6F3F;
-pub const COLOR_ACCENT_ACTIVE: u32 = 0xD84B1D;
+// Signal vermilion for icons/badges/indicators (5.3:1+ on all dark surfaces)
+pub const COLOR_ACCENT: u32 = 0xF06430;
+pub const COLOR_ACCENT_HOVER: u32 = 0xFF7B47;
+pub const COLOR_ACCENT_ACTIVE: u32 = 0xA63508;
+// Deepened button fill so #FFFFFF labels pass WCAG AA (5.18:1 default, 4.77:1 hover)
+pub const COLOR_ACCENT_BTN: u32 = 0xC2410C;
+pub const COLOR_ACCENT_BTN_HOVER: u32 = 0xC9471A;
 
-pub const COLOR_EMERALD: u32 = 0x22C55E;
-pub const COLOR_AMBER: u32 = 0xF59E0B;
-pub const COLOR_CRIMSON: u32 = 0xEF4444;
+pub const COLOR_EMERALD: u32 = 0x34D399;
+pub const COLOR_AMBER: u32 = 0xFBBF24;
+pub const COLOR_CRIMSON: u32 = 0xF87171;
+pub const COLOR_CRIMSON_BTN: u32 = 0xB91C1C;
+pub const COLOR_CRIMSON_BTN_HOVER: u32 = 0xDC2626;
+pub const COLOR_CRIMSON_BTN_ACTIVE: u32 = 0x991B1B;
 
 pub const FONT_UI: &str = "Inter";
 pub const FONT_MONO: &str = "JetBrains Mono";
@@ -151,52 +159,52 @@ pub fn apply_deadbolt_theme(cx: &mut App) {
         c.popover_foreground = text_primary();
         c.overlay = hsla(0.0, 0.0, 0.0, 0.70);
 
-        c.primary = accent();
-        c.primary_hover = accent_hover();
+        c.primary = rgb(COLOR_ACCENT_BTN).into();
+        c.primary_hover = rgb(COLOR_ACCENT_BTN_HOVER).into();
         c.primary_active = rgb(COLOR_ACCENT_ACTIVE).into();
         c.primary_foreground = rgb(0xFFFFFF).into();
 
         c.secondary = bg_control();
         c.secondary_hover = bg_control_hover();
-        c.secondary_active = rgb(0x2E2E38).into();
+        c.secondary_active = rgb(COLOR_CONTROL_ACTIVE).into();
         c.secondary_foreground = text_primary();
 
         c.button = bg_control();
         c.button_hover = bg_control_hover();
-        c.button_active = rgb(0x2E2E38).into();
+        c.button_active = rgb(COLOR_CONTROL_ACTIVE).into();
         c.button_foreground = text_primary();
-        c.button_primary = accent();
-        c.button_primary_hover = accent_hover();
+        c.button_primary = rgb(COLOR_ACCENT_BTN).into();
+        c.button_primary_hover = rgb(COLOR_ACCENT_BTN_HOVER).into();
         c.button_primary_active = rgb(COLOR_ACCENT_ACTIVE).into();
         c.button_primary_foreground = rgb(0xFFFFFF).into();
         c.button_secondary = bg_control();
         c.button_secondary_hover = bg_control_hover();
-        c.button_secondary_active = rgb(0x2E2E38).into();
+        c.button_secondary_active = rgb(COLOR_CONTROL_ACTIVE).into();
         c.button_secondary_foreground = text_primary();
 
         c.success = emerald();
-        c.success_foreground = rgb(0xFFFFFF).into();
+        c.success_foreground = rgb(0x0A0B0E).into();
         c.warning = amber();
-        c.warning_foreground = rgb(0x0B0B0D).into();
-        c.danger = crimson();
+        c.warning_foreground = rgb(0x0A0B0E).into();
+        c.danger = rgb(COLOR_CRIMSON_BTN).into();
         c.danger_foreground = rgb(0xFFFFFF).into();
         c.info = accent();
         c.info_foreground = rgb(0xFFFFFF).into();
 
         c.accent = bg_control();
         c.accent_foreground = text_primary();
-        c.switch = bg_control();
+        c.switch = rgb(COLOR_CONTROL_ACTIVE).into();
         c.switch_thumb = text_primary();
         c.slider_bar = accent();
         c.slider_thumb = rgb(0xFFFFFF).into();
         c.progress_bar = accent();
         c.list = bg_card();
         c.list_hover = bg_control();
-        c.list_active = with_alpha(accent(), 0.16);
+        c.list_active = with_alpha(accent(), 0.14);
         c.list_active_border = accent();
         c.scrollbar = bg_canvas();
-        c.scrollbar_thumb = rgb(0x2E2E38).into();
-        c.scrollbar_thumb_hover = rgb(0x424250).into();
+        c.scrollbar_thumb = rgb(COLOR_BORDER_SUBTLE).into();
+        c.scrollbar_thumb_hover = rgb(0x474C5E).into();
     });
 }
 

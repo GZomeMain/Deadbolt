@@ -231,6 +231,24 @@ impl UiImmutabilityGuards {
         }
     }
 
+    pub fn can_remove_yt_handle(
+        locked: bool,
+        active: Option<&BlockRule>,
+        handle: &str,
+    ) -> bool {
+        if !locked {
+            return true;
+        }
+        let Some(yt) = active.and_then(|r| r.youtube.as_ref()) else {
+            return true;
+        };
+        if yt.mode == BlockMode::Allowlist {
+            true
+        } else {
+            !yt.handles.iter().any(|h| h.eq_ignore_ascii_case(handle))
+        }
+    }
+
     pub fn can_toggle_yt_flag(locked: bool, was_enabled: bool, next_val: bool) -> bool {
         if !locked {
             return true;

@@ -205,58 +205,53 @@ impl DeadboltRoot {
     }
 
     fn render_blocks_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .justify_between()
-            .child(widgets::section_label("BLOCKS"))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("blocks-templates-btn")
-                            .small()
-                            .label("Templates")
-                            .icon(
-                                Icon::default()
-                                    .path("icons/chevron-down.svg")
-                                    .size(px(13.0)),
-                            )
-                            .dropdown_menu(|menu, _, _| {
-                                menu.menu("Hard No-Shorts (YouTube)", Box::new(TplNoShorts))
-                                    .menu("Deep Study (Apps + Sites)", Box::new(TplDeepStudy))
-                                    .menu("Daily YouTube Cap (30m)", Box::new(TplDailyAllowance))
-                                    .separator()
-                                    .menu("Import JSON...", Box::new(TplImportJson))
-                            }),
-                    )
-                    .child(
-                        Button::new("blocks-new-btn")
-                            .primary()
-                            .small()
-                            .icon(Icon::default().path("icons/plus.svg").size(px(13.0)))
-                            .label("New Block")
-                            .on_click(cx.listener(|root, _, window, cx| {
-                                let existing_ids: Vec<String> =
-                                    root.blocks().iter().map(|b| b.id.clone()).collect();
-                                let name = "Focus Block".to_string();
-                                let fresh = BlockProfile {
-                                    id: slugify_block_id(&name, &existing_ids),
-                                    name,
-                                    enabled: false,
-                                    rule: BlockRule::default(),
-                                    lock_type: LockType::Timer {
-                                        remaining_monotonic_secs: 3600,
-                                    },
-                                    unlock_method: UnlockMethod::RandomText { char_count: 30 },
-                                };
-                                root.select_editor_profile(fresh, true, window, cx);
-                            })),
-                    ),
-            )
+        widgets::page_header(
+            "Blocks",
+            "Create, configure, and lock profiles for apps, websites, YouTube, and schedules.",
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("blocks-templates-btn")
+                        .small()
+                        .label("Templates")
+                        .icon(
+                            Icon::default()
+                                .path("icons/chevron-down.svg")
+                                .size(px(13.0)),
+                        )
+                        .dropdown_menu(|menu, _, _| {
+                            menu.menu("Hard No-Shorts (YouTube)", Box::new(TplNoShorts))
+                                .menu("Deep Study (Apps + Sites)", Box::new(TplDeepStudy))
+                                .menu("Daily YouTube Cap (30m)", Box::new(TplDailyAllowance))
+                                .separator()
+                                .menu("Import JSON...", Box::new(TplImportJson))
+                        }),
+                )
+                .child(
+                    Button::new("blocks-new-btn")
+                        .primary()
+                        .small()
+                        .icon(Icon::default().path("icons/plus.svg").size(px(13.0)))
+                        .label("New Block")
+                        .on_click(cx.listener(|root, _, window, cx| {
+                            let existing_ids: Vec<String> =
+                                root.blocks().iter().map(|b| b.id.clone()).collect();
+                            let name = "Focus Block".to_string();
+                            let fresh = BlockProfile {
+                                id: slugify_block_id(&name, &existing_ids),
+                                name,
+                                enabled: false,
+                                rule: BlockRule::default(),
+                                lock_type: LockType::Timer {
+                                    remaining_monotonic_secs: 3600,
+                                },
+                                unlock_method: UnlockMethod::RandomText { char_count: 30 },
+                            };
+                            root.select_editor_profile(fresh, true, window, cx);
+                        })),
+                ),
+        )
     }
 
     pub fn render_blocks_view(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -314,25 +309,32 @@ impl DeadboltRoot {
                     .child(
                         v_flex()
                             .w_full()
-                            .p_5()
-                            .gap_4()
-                            .child(self.render_blocks_header(cx))
-                            .child(if wide {
-                                h_flex()
-                                    .w_full()
-                                    .items_start()
-                                    .gap_4()
-                                    .child(div().w(px(270.0)).flex_shrink_0().child(master))
-                                    .child(div().flex_1().min_w_0().child(detail))
-                                    .into_any_element()
-                            } else {
+                            .items_center()
+                            .px_6()
+                            .py_5()
+                            .child(
                                 v_flex()
                                     .w_full()
+                                    .max_w(px(1240.0))
                                     .gap_4()
-                                    .child(master)
-                                    .child(detail)
-                                    .into_any_element()
-                            }),
+                                    .child(self.render_blocks_header(cx))
+                                    .child(if wide {
+                                        h_flex()
+                                            .w_full()
+                                            .items_start()
+                                            .gap_5()
+                                            .child(div().w(px(268.0)).flex_shrink_0().child(master))
+                                            .child(div().flex_1().min_w_0().child(detail))
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .w_full()
+                                            .gap_4()
+                                            .child(master)
+                                            .child(detail)
+                                            .into_any_element()
+                                    }),
+                            ),
                     ),
             )
     }
@@ -561,43 +563,21 @@ impl DeadboltRoot {
                     ),
             )
             .when(!locked && uses_browser && !self.has_verified_browser_heartbeat(), |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(theme::with_alpha(theme::amber(), 0.10))
-                        .border_1()
-                        .border_color(theme::with_alpha(theme::amber(), 0.35))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Icon::default()
-                                        .path("icons/triangle-alert.svg")
-                                        .size(px(14.0))
-                                        .text_color(theme::amber()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::amber())
-                                        .child("Browser extension not connected"),
-                                ),
-                        )
-                        .child(
-                            Button::new("editor-browsers-btn")
-                                .xsmall()
-                                .label("Browsers")
-                                .on_click(cx.listener(|root, _, _, cx| {
-                                    root.switch_view(NavView::Browsers, cx);
-                                })),
-                        ),
-                )
+                this.child(widgets::callout_banner(
+                    theme::amber(),
+                    "icons/triangle-alert.svg",
+                    "Browser extension not connected",
+                    None,
+                    Some(
+                        Button::new("editor-browsers-btn")
+                            .xsmall()
+                            .label("Open Browsers")
+                            .on_click(cx.listener(|root, _, _, cx| {
+                                root.switch_view(NavView::Browsers, cx);
+                            }))
+                            .into_any_element(),
+                    ),
+                ))
             })
             // Inline Name Input
             .child(
@@ -614,14 +594,14 @@ impl DeadboltRoot {
                     )
                     .child(div().w(px(260.0)).child(Input::new(&self.editor_name_input).small())),
             )
-            // Animated Sub-Tab Bar
+            // Animated Sub-Tab Bar (flush bottom indicator)
             .child(
                 div()
                     .relative()
                     .w_full()
                     .border_b_1()
                     .border_color(theme::border_hairline())
-                    .pb_1()
+                    .pb_2()
                     .child(
                         h_flex()
                             .relative()
@@ -629,7 +609,7 @@ impl DeadboltRoot {
                             .child(
                                 div()
                                     .absolute()
-                                    .bottom(px(-4.0))
+                                    .bottom(px(-8.0))
                                     .left(px(curr_x + 10.0))
                                     .w(px(SUBTAB_WIDTH - 20.0))
                                     .h(px(2.0))

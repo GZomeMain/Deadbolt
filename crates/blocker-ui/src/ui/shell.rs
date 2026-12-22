@@ -52,8 +52,9 @@ use crate::ui::date_picker::{
     eval_until_preview, make_bounds_cells, CalendarPopoverState, DatePickerTarget,
 };
 use crate::ui::schedule_modal::{make_grid_bounds_cell, ScheduleModalState};
+use crate::ui::widgets;
 
-const NAV_TAB_WIDTH: f32 = 92.0;
+const NAV_TAB_WIDTH: f32 = 96.0;
 const NAV_TAB_GAP: f32 = 4.0;
 
 #[derive(Debug, Clone)]
@@ -2131,7 +2132,7 @@ impl DeadboltRoot {
     fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_w: f32 = window.viewport_size().width.into();
         let compact = viewport_w < 860.0;
-        let tab_width = if compact { 72.0 } else { NAV_TAB_WIDTH };
+        let tab_width = if compact { 80.0 } else { NAV_TAB_WIDTH };
         let tab_gap = if compact { 2.0 } else { NAV_TAB_GAP };
         let curr_idx = Self::nav_index(self.active_view);
         let stride = tab_width + tab_gap;
@@ -2193,7 +2194,7 @@ impl DeadboltRoot {
                                         .text_sm()
                                         .font_weight(gpui_kit::FontWeight::BOLD)
                                         .text_color(theme::text_primary())
-                                        .child("DEADBOLT"),
+                                        .child("Deadbolt"),
                                 )
                             }),
                     )
@@ -2394,49 +2395,22 @@ impl DeadboltRoot {
     fn render_service_offline_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let err = self.service_error.as_ref()?;
         Some(
-            div().px_5().pt_4().child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_2p5()
-                    .rounded(px(8.0))
-                    .bg(theme::with_alpha(theme::crimson(), 0.14))
-                    .border_1()
-                    .border_color(theme::with_alpha(theme::crimson(), 0.45))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                Icon::default()
-                                    .path("icons/triangle-alert.svg")
-                                    .size(px(15.0))
-                                    .text_color(theme::crimson()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(theme::crimson())
-                                    .child("Service offline"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(err.clone()),
-                            ),
-                    )
-                    .child(
+            div().w_full().flex().justify_center().px_6().pt_4().child(
+                div().w_full().max_w(px(1240.0)).child(widgets::callout_banner(
+                    theme::crimson(),
+                    "icons/triangle-alert.svg",
+                    "Service offline",
+                    Some(err.clone().into()),
+                    Some(
                         Button::new("service-offline-retry")
                             .xsmall()
                             .label("Retry")
                             .on_click(cx.listener(|root, _, _, _| {
                                 root.ipc.send(IpcCommand::Refresh);
-                            })),
+                            }))
+                            .into_any_element(),
                     ),
+                )),
             ),
         )
     }
