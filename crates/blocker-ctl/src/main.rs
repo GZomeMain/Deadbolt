@@ -56,6 +56,11 @@ enum Commands {
         #[arg(long)]
         response: Option<String>,
     },
+    /// Spend the biweekly bypass token (1 per 14 days via verified SNTP, capped at 1) to disable an active lock
+    UseBypassToken {
+        #[arg(long)]
+        block: String,
+    },
     /// Delete an unlocked block by ID
     Delete {
         #[arg(long)]
@@ -267,6 +272,18 @@ fn main() -> Result<()> {
                         }
                         println!("  Wall Clock Tampered: {}", status.wall_clock_tampered);
                         println!("  Fail-Closed Tamper:  {}", status.fail_closed_tamper);
+                        match status.next_bypass_token_in_secs {
+                            Some(secs) if status.bypass_tokens == 0 => {
+                                println!(
+                                    "  Bypass Tokens:       {}/1 (next in {})",
+                                    status.bypass_tokens,
+                                    format_duration_human(secs)
+                                );
+                            }
+                            _ => {
+                                println!("  Bypass Tokens:       {}/1", status.bypass_tokens);
+                            }
+                        }
                         if status.blocks.is_empty() {
                             println!("  Blocks:              (none)");
                         } else {
@@ -405,6 +422,18 @@ fn main() -> Result<()> {
                     );
                 }
                 AdminResponse::Error { message } => bail!("unlock rejected: {message}"),
+                _ => {}
+            }
+        }
+        Commands::UseBypassToken { block } => {
+            match send_admin_request(&AdminRequest::UseBypassToken { block_id: block })? {
+                AdminResponse::Ok { message, status } => {
+                    println!(
+                        "OK: {message} (rules_version={}, locked={}, bypass_tokens={}/1)",
+                        status.rules_version, status.locked, status.bypass_tokens
+                    );
+                }
+                AdminResponse::Error { message } => bail!("bypass token rejected: {message}"),
                 _ => {}
             }
         }

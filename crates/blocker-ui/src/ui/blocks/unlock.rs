@@ -1,7 +1,8 @@
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::{div, prelude::FluentBuilder as _, px, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _};
 use shared::schema::{BlockProfile, UnlockMethod};
 use crate::core::actions::{
@@ -9,6 +10,7 @@ use crate::core::actions::{
     CooldownUnit, MAX_COOLDOWN_SECS, MIN_COOLDOWN_SECS,
 };
 use crate::core::guards::UiImmutabilityGuards;
+use crate::core::ipc_client::IpcCommand;
 use crate::theme;
 use crate::ui::shell::DeadboltRoot;
 use crate::ui::widgets;
@@ -169,12 +171,93 @@ impl DeadboltRoot {
         }
 
         let details = match &ed.profile.unlock_method {
-            UnlockMethod::Unbreakable => div()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme::crimson())
-                .child("Warning: Unbreakable blocks cannot be paused, weakened, or unlocked early.")
-                .into_any_element(),
+            UnlockMethod::Unbreakable => {
+                let tokens = self
+                    .service_status
+                    .as_ref()
+                    .map(|s| s.bypass_tokens)
+                    .unwrap_or(0);
+                let next_in = self
+                    .service_status
+                    .as_ref()
+                    .and_then(|s| s.next_bypass_token_in_secs);
+                let can_spend = locked
+                    && tokens > 0
+                    && existing_block
+                        .is_some_and(|b| matches!(b.unlock_method, UnlockMethod::Unbreakable));
+                let block_id_opt = existing_block.map(|b| b.id.clone());
+                let token_subtitle = if tokens > 0 {
+                    "1/1 available — recharges every 14 days via verified SNTP.".to_string()
+                } else if let Some(secs) = next_in {
+                    format!(
+                        "0/1 available — next token in {} (verified SNTP).",
+                        format_duration_human(secs)
+                    )
+                } else {
+                    "0/1 available — recharges every 14 days via verified SNTP.".to_string()
+                };
+
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme::crimson())
+                            .child(
+                                "Warning: Unbreakable blocks cannot be paused, weakened, or unlocked early (except by spending your biweekly bypass token).",
+                            ),
+                    )
+                    .child(
+                        widgets::inset_row()
+                            .px_3()
+                            .py_2p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child("Biweekly Bypass Token"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .child(token_subtitle),
+                                            ),
+                                    )
+                                    .when(locked, |row| {
+                                        if let Some(bid) = block_id_opt.clone() {
+                                            row.child(
+                                                Button::new("use-bypass-token-btn")
+                                                    .small()
+                                                    .danger()
+                                                    .disabled(!can_spend)
+                                                    .label("Use Bypass Token")
+                                                    .on_click(cx.listener(move |root, _, _, _| {
+                                                        root.ipc.send(IpcCommand::UseBypassToken(
+                                                            bid.clone(),
+                                                        ));
+                                                    })),
+                                            )
+                                        } else {
+                                            row
+                                        }
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
 
             UnlockMethod::RandomText { char_count } => v_flex()
                 .w_full()

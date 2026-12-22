@@ -117,6 +117,8 @@ fn load_initial_state<P: shared::os::DataProtector>(
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: shared::schema::BYPASS_TOKEN_CAP,
+            last_bypass_token_mint_utc: None,
         },
         StateLoadOutcome::Tampered(reason) => {
             eprintln!("CRITICAL: state tamper detected ({reason}); failing closed");
@@ -151,6 +153,8 @@ fn load_initial_state<P: shared::os::DataProtector>(
                 wall_clock_tampered: true,
                 fail_closed_tamper: true,
                 active_cooldowns: BTreeMap::new(),
+                bypass_tokens: 0,
+                last_bypass_token_mint_utc: None,
             }
         }
     }

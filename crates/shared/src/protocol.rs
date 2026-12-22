@@ -368,6 +368,7 @@ pub enum AdminRequest {
     ExtendBlock { block_id: String, add_seconds: u64 },
     RequestUnlockChallenge { block_id: String },
     SubmitUnlockChallenge { block_id: String, response: String },
+    UseBypassToken { block_id: String },
     StartBlock {
         block_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -431,6 +432,10 @@ pub struct ServiceStatus {
     pub blocks: Vec<BlockProfile>,
     pub effective_rule: EffectiveRule,
     pub browser_heartbeats: Vec<BrowserHeartbeatStatus>,
+    #[serde(default)]
+    pub bypass_tokens: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_bypass_token_in_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

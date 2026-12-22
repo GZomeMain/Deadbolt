@@ -255,6 +255,7 @@ impl LockClockTracker {
         if let Some(verified) = accepted_sntp {
             state.last_sntp_verified_utc = Some(verified);
             state.wall_clock_tampered = false;
+            state.try_mint_bypass_token(verified);
             self.trusted_utc = verified;
             self.baseline_mono_ms = now_mono;
             self.baseline_wall_utc = verified;
@@ -499,6 +500,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: std::collections::BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         }
     }
 
@@ -603,6 +606,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: std::collections::BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
 
         // 5s elapse with NO matching activity -> used_today_secs stays 0
@@ -681,6 +686,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: std::collections::BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
 
         // Initially in Work phase -> actively blocking
@@ -759,6 +766,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: std::collections::BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
 
         assert!(state.blocks[0].is_locked_at(tracker.trusted_utc()));
@@ -839,6 +848,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns,
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
 
         // Simulate clean reboot 20 minutes after t0: monotonic_ms resets below prior checkpoint.

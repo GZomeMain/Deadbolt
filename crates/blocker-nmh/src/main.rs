@@ -765,6 +765,8 @@ mod tests {
                 ..Default::default()
             },
             browser_heartbeats: Vec::new(),
+            bypass_tokens: 1,
+            next_bypass_token_in_secs: None,
         }
     }
 

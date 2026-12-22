@@ -905,6 +905,19 @@ impl EffectiveRule {
     }
 }
 
+/// Interval between biweekly bypass token grants (14 days in seconds).
+pub const BYPASS_TOKEN_INTERVAL_SECS: i64 = 1_209_600;
+/// Maximum number of bypass tokens that can be held (no hoarding).
+pub const BYPASS_TOKEN_CAP: u8 = 1;
+
+fn default_bypass_tokens() -> u8 {
+    BYPASS_TOKEN_CAP
+}
+
+fn is_default_bypass_tokens(v: &u8) -> bool {
+    *v == BYPASS_TOKEN_CAP
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedState {
     pub rules_version: u64,
@@ -918,6 +931,53 @@ pub struct PersistedState {
     pub fail_closed_tamper: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active_cooldowns: BTreeMap<String, DateTime<Utc>>,
+    #[serde(
+        default = "default_bypass_tokens",
+        skip_serializing_if = "is_default_bypass_tokens"
+    )]
+    pub bypass_tokens: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bypass_token_mint_utc: Option<DateTime<Utc>>,
+}
+
+impl PersistedState {
+    /// Mints a bypass token (capped at `BYPASS_TOKEN_CAP`) exclusively from an SNTP-verified
+    /// UTC timestamp once at least 14 days (1,209,600 s) have elapsed since the last mint anchor.
+    /// Returns `true` if a new token was granted.
+    pub fn try_mint_bypass_token(&mut self, verified_sntp_utc: DateTime<Utc>) -> bool {
+        let Some(prev) = self.last_bypass_token_mint_utc else {
+            self.last_bypass_token_mint_utc = Some(verified_sntp_utc);
+            return false;
+        };
+        let elapsed = (verified_sntp_utc - prev).num_seconds();
+        if elapsed >= BYPASS_TOKEN_INTERVAL_SECS {
+            self.last_bypass_token_mint_utc = Some(verified_sntp_utc);
+            if self.bypass_tokens < BYPASS_TOKEN_CAP {
+                self.bypass_tokens = BYPASS_TOKEN_CAP;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Seconds remaining until the next biweekly bypass token is eligible, if currently below cap.
+    pub fn next_bypass_token_in_secs(&self, now_utc: DateTime<Utc>) -> Option<u64> {
+        if self.bypass_tokens >= BYPASS_TOKEN_CAP {
+            return None;
+        }
+        let prev = self.last_bypass_token_mint_utc?;
+        let elapsed = (now_utc - prev).num_seconds().max(0);
+        Some((BYPASS_TOKEN_INTERVAL_SECS - elapsed).max(0) as u64)
+    }
+
+    /// Consumes one bypass token, returning `false` if none are available.
+    pub fn consume_bypass_token(&mut self) -> bool {
+        if self.bypass_tokens == 0 {
+            return false;
+        }
+        self.bypass_tokens -= 1;
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1511,6 +1571,8 @@ impl<P: DataProtector> StateStore<P> {
                 wall_clock_tampered: legacy.state.wall_clock_tampered,
                 fail_closed_tamper: legacy.state.fail_closed_tamper,
                 active_cooldowns: BTreeMap::new(),
+                bypass_tokens: BYPASS_TOKEN_CAP,
+                last_bypass_token_mint_utc: None,
             });
         }
 
@@ -1830,6 +1892,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: BYPASS_TOKEN_CAP,
+            last_bypass_token_mint_utc: None,
         };
         store.save(&state).unwrap();
         assert!(matches!(store.load(), StateLoadOutcome::Loaded(_)));
@@ -2278,6 +2342,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: active_cooldowns.clone(),
+            bypass_tokens: BYPASS_TOKEN_CAP,
+            last_bypass_token_mint_utc: None,
         };
         store.save(&state).unwrap();
         match store.load() {
@@ -2288,5 +2354,52 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bypass_token_sntp_minting_cap_and_backward_compat() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let mut state = PersistedState {
+            rules_version: 1,
+            blocks: vec![],
+            last_checkpoint_utc: t0,
+            last_checkpoint_monotonic_ms: 0,
+            last_sntp_verified_utc: None,
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+            active_cooldowns: BTreeMap::new(),
+            bypass_tokens: BYPASS_TOKEN_CAP,
+            last_bypass_token_mint_utc: None,
+        };
+
+        // First SNTP verification anchors the mint timer without exceeding cap
+        assert!(!state.try_mint_bypass_token(t0));
+        assert_eq!(state.bypass_tokens, 1);
+        assert_eq!(state.last_bypass_token_mint_utc, Some(t0));
+
+        // Spend the starting token
+        assert!(state.consume_bypass_token());
+        assert_eq!(state.bypass_tokens, 0);
+        assert!(!state.consume_bypass_token());
+
+        // 13 days later -> still not eligible
+        assert!(!state.try_mint_bypass_token(t0 + Duration::days(13)));
+        assert_eq!(state.bypass_tokens, 0);
+        assert_eq!(
+            state.next_bypass_token_in_secs(t0 + Duration::days(13)),
+            Some(86_400)
+        );
+
+        // 14 days later via verified SNTP -> mints exactly 1 token
+        assert!(state.try_mint_bypass_token(t0 + Duration::days(14)));
+        assert_eq!(state.bypass_tokens, 1);
+        assert_eq!(
+            state.next_bypass_token_in_secs(t0 + Duration::days(14)),
+            None
+        );
+
+        // 42 days later -> capped at 1 (no hoarding)
+        assert!(!state.try_mint_bypass_token(t0 + Duration::days(42)));
+        assert_eq!(state.bypass_tokens, 1);
     }
 }

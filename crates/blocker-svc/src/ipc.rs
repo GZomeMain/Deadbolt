@@ -261,6 +261,8 @@ impl<P: DataProtector> SharedServiceState<P> {
             blocks: self.state.blocks.clone(),
             effective_rule,
             browser_heartbeats: self.heartbeat.heartbeat_statuses(now_mono_ms),
+            bypass_tokens: self.state.bypass_tokens,
+            next_bypass_token_in_secs: self.state.next_bypass_token_in_secs(trusted_utc),
         }
     }
 
@@ -562,6 +564,70 @@ impl<P: DataProtector> SharedServiceState<P> {
                 self.broadcast_sync(trusted_utc);
                 AdminResponse::Ok {
                     message: format!("unlocked block '{block_id}'"),
+                    status: self.to_status(now_mono, trusted_utc),
+                }
+            }
+            AdminRequest::UseBypassToken { block_id } => {
+                if self.state.fail_closed_tamper {
+                    return AdminResponse::Error {
+                        message: "service is in fail-closed tamper state".to_string(),
+                    };
+                }
+                let Some(idx) = self.state.blocks.iter().position(|b| b.id == block_id) else {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' not found"),
+                    };
+                };
+                if !self.state.blocks[idx].is_locked_at(trusted_utc) {
+                    return AdminResponse::Error {
+                        message: format!("block '{block_id}' is not currently locked"),
+                    };
+                }
+                if self.state.bypass_tokens == 0 {
+                    let msg = match self.state.next_bypass_token_in_secs(trusted_utc) {
+                        Some(secs) => format!(
+                            "no bypass token available (next token eligible in {secs}s via verified SNTP)"
+                        ),
+                        None => "no bypass token available (mints every 14 days via verified SNTP)"
+                            .to_string(),
+                    };
+                    return AdminResponse::Error { message: msg };
+                }
+
+                // Invariant: persist token consumption atomically to state.json BEFORE releasing the lock.
+                let prev_state = self.state.clone();
+                if !self.state.consume_bypass_token() {
+                    return AdminResponse::Error {
+                        message: "no bypass token available".to_string(),
+                    };
+                }
+                if self.state.last_bypass_token_mint_utc.is_none() {
+                    self.state.last_bypass_token_mint_utc =
+                        Some(self.state.last_sntp_verified_utc.unwrap_or(trusted_utc));
+                }
+                if let Err(message) = self.persist_or_rollback(
+                    prev_state,
+                    trusted_utc,
+                    now_mono,
+                    "failed to persist bypass token consumption",
+                ) {
+                    return AdminResponse::Error { message };
+                }
+
+                let consumed_state = self.state.clone();
+                self.state.active_cooldowns.remove(&block_id);
+                self.state.blocks[idx].mark_unlocked();
+                if let Err(message) = self.persist_or_rollback(
+                    consumed_state,
+                    trusted_utc,
+                    now_mono,
+                    "token consumed, but failed to persist unlocked block state",
+                ) {
+                    return AdminResponse::Error { message };
+                }
+                self.broadcast_sync(trusted_utc);
+                AdminResponse::Ok {
+                    message: format!("used bypass token to unlock block '{block_id}'"),
                     status: self.to_status(now_mono, trusted_utc),
                 }
             }
@@ -1355,6 +1421,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
         let tracker = LockClockTracker::new(clock.as_ref());
         let shared = Arc::new(Mutex::new((
@@ -1439,6 +1507,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
         let mut tracker = LockClockTracker::new(&clock);
         let (tx, rx) = mpsc::channel();
@@ -1567,6 +1637,8 @@ mod tests {
                 wall_clock_tampered: false,
                 fail_closed_tamper: false,
                 active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
             },
             store,
             heartbeat: HeartbeatCoordinator::new(),
@@ -1811,6 +1883,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
         let mut tracker = LockClockTracker::new(&clock);
         let (tx, rx) = mpsc::channel();
@@ -2067,7 +2141,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deadbolt_cd_persist_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 16, 10, 0, 0).unwrap();
         let clock = MutableClock {
             mono_ms: Mutex::new(10_000),
             wall_utc: Mutex::new(t0),
@@ -2093,6 +2167,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
         let mut tracker = LockClockTracker::new(&clock);
         let mut svc_state = SharedServiceState {
@@ -2362,7 +2438,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deadbolt_ql_until_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 16, 10, 0, 0).unwrap();
         let clock = MutableClock {
             mono_ms: Mutex::new(10_000),
             wall_utc: Mutex::new(t0),
@@ -2378,6 +2454,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
         let mut tracker = LockClockTracker::new(&clock);
         let mut svc_state = SharedServiceState {
@@ -2590,7 +2668,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deadbolt_sb_until_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap();
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 16, 10, 0, 0).unwrap();
         let clock = FixedUtcClock(t0);
         let store = StateStore::new(dir.join("state.json"), dir.join("key.dpapi"), MockProtector);
         let blocks = vec![
@@ -2635,6 +2713,8 @@ mod tests {
             wall_clock_tampered: false,
             fail_closed_tamper: false,
             active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: None,
         };
         let mut tracker = LockClockTracker::new(&clock);
         let mut svc_state = SharedServiceState {
@@ -2732,6 +2812,101 @@ mod tests {
             &mut tracker,
         );
         assert!(matches!(ongoing_ext, AdminResponse::Error { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn use_bypass_token_unlocks_unbreakable_and_persists_consumption() {
+        struct FixedUtcClock(DateTime<Utc>);
+        impl ClockSource for FixedUtcClock {
+            fn monotonic_ms(&self) -> u64 {
+                10_000
+            }
+            fn wall_utc(&self) -> DateTime<Utc> {
+                self.0
+            }
+            fn query_sntp(&self) -> Option<DateTime<Utc>> {
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("deadbolt_bypass_tok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 16, 10, 0, 0).unwrap();
+        let clock = FixedUtcClock(t0);
+        let store = StateStore::new(dir.join("state.json"), dir.join("key.dpapi"), MockProtector);
+
+        let block = BlockProfile {
+            id: "hard-lock".into(),
+            name: "Hard Lock".into(),
+            enabled: true,
+            rule: BlockRule::default(),
+            lock_type: LockType::Timer {
+                remaining_monotonic_secs: 3600,
+            },
+            unlock_method: UnlockMethod::Unbreakable,
+        };
+        let state = PersistedState {
+            rules_version: 1,
+            blocks: vec![block],
+            last_checkpoint_utc: t0,
+            last_checkpoint_monotonic_ms: 10_000,
+            last_sntp_verified_utc: Some(t0),
+            wall_clock_tampered: false,
+            fail_closed_tamper: false,
+            active_cooldowns: BTreeMap::new(),
+            bypass_tokens: 1,
+            last_bypass_token_mint_utc: Some(t0),
+        };
+        store.save(&state).unwrap();
+        let mut tracker = LockClockTracker::new(&clock);
+        let mut svc_state = SharedServiceState {
+            state,
+            store,
+            heartbeat: HeartbeatCoordinator::new(),
+            hb_writers: HashMap::new(),
+            unlocks: UnlockCoordinator::default(),
+        };
+
+        // Spending token unlocks the unbreakable lock and drops balance to 0
+        let resp = svc_state.handle_admin_request(
+            AdminRequest::UseBypassToken {
+                block_id: "hard-lock".into(),
+            },
+            &clock,
+            &mut tracker,
+        );
+        match resp {
+            AdminResponse::Ok { status, .. } => {
+                assert!(!status.locked);
+                assert_eq!(status.bypass_tokens, 0);
+                assert!(status.next_bypass_token_in_secs.is_some());
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        // Re-lock and confirm a second spend is rejected while token balance is 0
+        svc_state.state.blocks[0].enabled = true;
+        svc_state.state.blocks[0].lock_type = LockType::Timer {
+            remaining_monotonic_secs: 3600,
+        };
+        let rejected = svc_state.handle_admin_request(
+            AdminRequest::UseBypassToken {
+                block_id: "hard-lock".into(),
+            },
+            &clock,
+            &mut tracker,
+        );
+        assert!(matches!(rejected, AdminResponse::Error { .. }));
+
+        // Persisted state.json reflects 0 tokens remaining
+        match svc_state.store.load() {
+            shared::schema::StateLoadOutcome::Loaded(loaded) => {
+                assert_eq!(loaded.bypass_tokens, 0);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -46,6 +46,7 @@ pub enum IpcCommand {
     },
     RequestUnlockChallenge(String),
     SubmitUnlockChallenge { block_id: String, response: String },
+    UseBypassToken(String),
 }
 
 #[derive(Debug)]
@@ -300,6 +301,18 @@ impl AdminIpcClient {
                                     result: res,
                                 }
                             }
+                            IpcCommand::UseBypassToken(block_id) => {
+                                let res = send_action(AdminRequest::UseBypassToken {
+                                    block_id: block_id.clone(),
+                                });
+                                if let Ok((_, st)) = &res {
+                                    poll_state_thread.record_status(st);
+                                }
+                                IpcEvent::UnlockSubmitted {
+                                    block_id,
+                                    result: res,
+                                }
+                            }
                         };
                         if evt_tx.send(evt).is_err() {
                             break;
@@ -432,6 +445,8 @@ mod tests {
             blocks: vec![],
             effective_rule: EffectiveRule::default(),
             browser_heartbeats: vec![],
+            bypass_tokens: 1,
+            next_bypass_token_in_secs: None,
         }
     }
 
