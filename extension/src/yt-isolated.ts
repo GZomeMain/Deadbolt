@@ -8,7 +8,7 @@ import {
   isValidChannelId,
   normalizeHandle,
 } from "./shared/rules";
-import { extractVideoIdFromUrl } from "./shared/yt-extractor";
+import { extractVideoIdFromUrl, isSameMediaTarget } from "./shared/yt-extractor";
 
 const PREHIDE_STYLE_ID = "deadbolt-prehide";
 const PENDING_ATTR = "data-deadbolt-pending";
@@ -34,6 +34,32 @@ function isMv2(): boolean {
   }
 }
 
+function hasManifestMainWorldScript(scriptFile: string): boolean {
+  try {
+    const cs = api.runtime.getManifest().content_scripts ?? [];
+    return cs.some(
+      (entry) =>
+        (entry as { world?: string; js?: string[] }).world === "MAIN" &&
+        Array.isArray(entry.js) &&
+        entry.js.includes(scriptFile)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function needsDynamicMainScriptInjection(): boolean {
+  return isMv2() && !hasManifestMainWorldScript("yt-main.js");
+}
+
+function requestMainResolve(): void {
+  try {
+    window.postMessage({ source: "deadbolt-isolated", event: "request-resolve" }, "*");
+  } catch {
+    // Ignore
+  }
+}
+
 function disconnectBootstrapObserver(): void {
   if (bootstrapObserver) {
     bootstrapObserver.disconnect();
@@ -56,7 +82,7 @@ function attachStyleAndScriptIfReady(): boolean {
     target.appendChild(style);
   }
 
-  if (isMv2() && !mainScriptInjected) {
+  if (needsDynamicMainScriptInjection() && !mainScriptInjected) {
     mainScriptInjected = true;
     const script = document.createElement("script");
     script.src = api.runtime.getURL("yt-main.js");
@@ -65,7 +91,7 @@ function attachStyleAndScriptIfReady(): boolean {
     script.addEventListener("load", () => script.remove());
   }
 
-  return !isMv2() || mainScriptInjected;
+  return !needsDynamicMainScriptInjection() || mainScriptInjected;
 }
 
 function injectMainWorldScriptIfNeeded(): void {
@@ -224,12 +250,15 @@ window.addEventListener("message", (event) => {
   }
 
   if (msgUrl !== currentUrl || msgVideoId !== currentVideoId) {
+    const sameTarget = isSameMediaTarget(currentUrl, msgUrl, currentVideoId, msgVideoId);
     currentUrl = msgUrl;
     currentVideoId = msgVideoId;
-    currentChannelId = null;
-    currentHandle = null;
-    currentIsLive = false;
-    guard.resetForNavigation();
+    if (!sameTarget) {
+      currentChannelId = null;
+      currentHandle = null;
+      currentIsLive = false;
+      guard.resetForNavigation();
+    }
   }
 
   if (msg.isLive) {
@@ -270,6 +299,16 @@ api.storage.onChanged.addListener((changes, area) => {
 });
 
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "hidden" && !currentChannelId) {
+    requestMainResolve();
+  }
+  evaluateCurrentPage();
+});
+
+window.addEventListener("pageshow", () => {
+  if (!currentChannelId) {
+    requestMainResolve();
+  }
   evaluateCurrentPage();
 });
 
@@ -286,9 +325,10 @@ api.runtime?.onMessage?.addListener((raw: unknown, _sender, sendResponse) => {
   return false;
 });
 
-// Pre-hide immediately and inject yt-main.js (with retry for MV2) before loading rules
+// Pre-hide immediately and inject yt-main.js (only when manifest does not declare world:"MAIN")
 ensurePrehideStyle();
 injectMainWorldScriptIfNeeded();
+requestMainResolve();
 
 // Load cached rules + handle map and only then evaluate (starts 2s fail-closed timer if needed)
 storageGet(["activeRule", "handleToChannelId"]).then((data) => {
@@ -298,6 +338,9 @@ storageGet(["activeRule", "handleToChannelId"]).then((data) => {
   }
   if (data.handleToChannelId && typeof data.handleToChannelId === "object") {
     handleToChannelId = data.handleToChannelId as Record<string, string>;
+  }
+  if (!currentChannelId) {
+    requestMainResolve();
   }
   evaluateCurrentPage();
 });

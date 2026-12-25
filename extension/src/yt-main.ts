@@ -8,6 +8,7 @@ import {
   extractFromNavigateDetail,
   extractHandleFromUrl,
   extractVideoIdFromUrl,
+  isSameMediaTarget,
   type ExtractedChannelInfo,
 } from "./shared/yt-extractor";
 
@@ -53,6 +54,40 @@ type FlexyLike = HTMLElement & {
   let hasSpaNavigated = false;
   let awaitingSpaFinish = false;
   let pollTimers: number[] = [];
+  let domObserver: MutationObserver | null = null;
+  let observerTimer: number | null = null;
+
+  function disconnectDomObserver(): void {
+    if (domObserver) {
+      domObserver.disconnect();
+      domObserver = null;
+    }
+    if (observerTimer !== null) {
+      clearTimeout(observerTimer);
+      observerTimer = null;
+    }
+  }
+
+  function ensureDomObserver(): void {
+    if (domObserver || typeof MutationObserver === "undefined" || typeof document === "undefined") {
+      return;
+    }
+    domObserver = new MutationObserver(() => {
+      if (observerTimer !== null) return;
+      observerTimer = window.setTimeout(() => {
+        observerTimer = null;
+        const resolved = resolveAllSources("dom-poll");
+        if (resolved.channelId) {
+          disconnectDomObserver();
+        }
+      }, 50);
+    });
+    try {
+      domObserver.observe(document, { childList: true, subtree: true });
+    } catch {
+      disconnectDomObserver();
+    }
+  }
 
   function cacheVideoChannel(
     videoId: string | null,
@@ -233,7 +268,9 @@ type FlexyLike = HTMLElement & {
 
       if (metaFresh) {
         const metaChannelId =
-          document.querySelector('meta[itemprop="channelId"]')?.getAttribute("content") || null;
+          document.querySelector('meta[itemprop="channelId"]')?.getAttribute("content") ||
+          document.querySelector('meta[itemprop="identifier"]')?.getAttribute("content") ||
+          null;
         if (isValidChannelId(metaChannelId)) {
           out.channelId = metaChannelId;
         }
@@ -318,6 +355,15 @@ type FlexyLike = HTMLElement & {
         acc,
         verifyCandidate(extractChannelInfo(w.ytInitialData), currentVideoId, hasSpaNavigated)
       );
+      const ytplayerRaw = (
+        w.ytplayer as { config?: { args?: { raw_player_response?: unknown } } } | undefined
+      )?.config?.args?.raw_player_response;
+      if (ytplayerRaw) {
+        mergeInfo(
+          acc,
+          verifyCandidate(extractChannelInfo(ytplayerRaw), currentVideoId, hasSpaNavigated)
+        );
+      }
     }
 
     if (!acc.channelId || !acc.handle) {
@@ -330,6 +376,7 @@ type FlexyLike = HTMLElement & {
 
     if (acc.channelId) {
       clearPollTimers();
+      disconnectDomObserver();
     }
 
     postInfo(event, currentUrl, currentVideoId, acc.channelId, acc.handle, forceEmit, acc.isLive);
@@ -338,7 +385,8 @@ type FlexyLike = HTMLElement & {
 
   function scheduleFollowUpPolls(): void {
     clearPollTimers();
-    for (const delay of [50, 150, 400, 800]) {
+    ensureDomObserver();
+    for (const delay of [50, 150, 400, 800, 1400, 1900]) {
       const id = window.setTimeout(() => {
         resolveAllSources("dom-poll");
       }, delay);
@@ -350,17 +398,38 @@ type FlexyLike = HTMLElement & {
     const nextUrl = location.href;
     const nextVideoId = extractVideoIdFromUrl(nextUrl);
     if (nextUrl === lastUrl && nextVideoId === lastVideoId) return;
+    const sameTarget = isSameMediaTarget(lastUrl, nextUrl, lastVideoId, nextVideoId);
     lastUrl = nextUrl;
     lastVideoId = nextVideoId;
-    hasSpaNavigated = true;
-    resolveAllSources(event, undefined, true);
-    scheduleFollowUpPolls();
+    if (!sameTarget) {
+      hasSpaNavigated = true;
+    }
+    const resolved = resolveAllSources(event, undefined, true);
+    if (!resolved.channelId) {
+      scheduleFollowUpPolls();
+    }
   }
 
   function extractVideoIdFromBody(body: unknown): string | null {
-    if (typeof body !== "string" || !body.startsWith("{")) return null;
+    let text: string | null = null;
+    if (typeof body === "string") {
+      text = body;
+    } else if (body instanceof ArrayBuffer && typeof TextDecoder !== "undefined") {
+      try {
+        text = new TextDecoder().decode(new Uint8Array(body));
+      } catch {
+        return null;
+      }
+    } else if (ArrayBuffer.isView(body) && typeof TextDecoder !== "undefined") {
+      try {
+        text = new TextDecoder().decode(body);
+      } catch {
+        return null;
+      }
+    }
+    if (!text || !text.startsWith("{")) return null;
     try {
-      const parsed = JSON.parse(body) as { videoId?: unknown };
+      const parsed = JSON.parse(text) as { videoId?: unknown };
       return typeof parsed.videoId === "string" && parsed.videoId.length > 0
         ? parsed.videoId
         : null;
@@ -394,6 +463,7 @@ type FlexyLike = HTMLElement & {
 
     if (info.channelId) {
       clearPollTimers();
+      disconnectDomObserver();
     }
     postInfo(
       "api",
@@ -424,14 +494,35 @@ type FlexyLike = HTMLElement & {
     ): Promise<Response> {
       const urlStr =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      const reqVideoId = extractVideoIdFromBody(init?.body);
+      const watched = isWatchedApiUrl(urlStr);
+      let reqVideoIdPromise: Promise<string | null> | null = null;
+      const initReqVideoId = extractVideoIdFromBody(init?.body);
+      if (
+        watched &&
+        !initReqVideoId &&
+        typeof Request !== "undefined" &&
+        input instanceof Request
+      ) {
+        try {
+          reqVideoIdPromise = input
+            .clone()
+            .text()
+            .then((txt) => extractVideoIdFromBody(txt))
+            .catch(() => null);
+        } catch {
+          reqVideoIdPromise = null;
+        }
+      }
       const resp = await origFetch(input, init);
-      if (isWatchedApiUrl(urlStr)) {
+      if (watched) {
         try {
           const clone = resp.clone();
           clone
             .json()
-            .then((json) => handleApiPayload(json, reqVideoId, urlStr))
+            .then(async (json) => {
+              const reqVideoId = initReqVideoId ?? (reqVideoIdPromise ? await reqVideoIdPromise : null);
+              handleApiPayload(json, reqVideoId, urlStr);
+            })
             .catch(() => {});
         } catch {
           // Ignore clone errors
@@ -549,18 +640,47 @@ type FlexyLike = HTMLElement & {
     scheduleFollowUpPolls();
   });
 
+  function forceResolveAndRepoll(event: DeadboltChannelMsg["event"] = "dom-poll"): void {
+    const resolved = resolveAllSources(event, undefined, true);
+    if (!resolved.channelId) {
+      scheduleFollowUpPolls();
+    }
+  }
+
+  window.addEventListener("message", (ev) => {
+    if (
+      ev.source === window &&
+      ev.data &&
+      ev.data.source === "deadbolt-isolated" &&
+      ev.data.event === "request-resolve"
+    ) {
+      forceResolveAndRepoll("dom-poll");
+    }
+  });
+
+  window.addEventListener("pageshow", () => {
+    forceResolveAndRepoll("dom-poll");
+  });
+
+  window.addEventListener("load", () => {
+    forceResolveAndRepoll("dom-poll");
+  });
+
   if (typeof document !== "undefined") {
+    document.addEventListener("DOMContentLoaded", () => {
+      forceResolveAndRepoll("dom-poll");
+    });
+    document.addEventListener("prerenderingchange", () => {
+      forceResolveAndRepoll("dom-poll");
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState !== "hidden") {
-        const resolved = resolveAllSources("dom-poll");
-        if (!resolved.channelId) {
-          scheduleFollowUpPolls();
-        }
+        forceResolveAndRepoll("dom-poll");
       }
     });
   }
 
-  // Immediately inspect already-populated globals/player/DOM (critical for MV2 <script> injection timing)
+  // Immediately inspect already-populated globals/player/DOM
   const initResolved = resolveAllSources("init", undefined, true);
   if (!initResolved.channelId) {
     scheduleFollowUpPolls();

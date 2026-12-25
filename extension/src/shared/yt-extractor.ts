@@ -59,6 +59,24 @@ function pickStr(rec: Record<string, unknown> | undefined, key: string): string 
   return typeof v === "string" && v.length > 0 ? v : null;
 }
 
+export function isSameMediaTarget(
+  prevUrl: string,
+  nextUrl: string,
+  prevVideoId: string | null,
+  nextVideoId: string | null
+): boolean {
+  if (prevVideoId !== null || nextVideoId !== null) {
+    return prevVideoId !== null && prevVideoId === nextVideoId;
+  }
+  try {
+    const a = new URL(prevUrl, "https://www.youtube.com");
+    const b = new URL(nextUrl, "https://www.youtube.com");
+    return a.origin === b.origin && a.pathname === b.pathname;
+  } catch {
+    return prevUrl === nextUrl;
+  }
+}
+
 export function extractVideoIdFromPayload(obj: unknown): string | null {
   const rec = asRecord(obj);
   if (!rec) return null;
@@ -96,16 +114,6 @@ export function extractVideoIdFromPayload(obj: unknown): string | null {
     pickStr(micro, "externalVideoId") ??
     extractVideoIdFromUrl(pickStr(asRecord(micro?.embed), "iframeUrl"));
   if (microVid) return microVid;
-
-  const autoplayVid = pickStr(
-    asRecord(
-      asRecord(
-        asRecord(asRecord(rec.playerOverlays)?.playerOverlayRenderer)?.autoplay
-      )?.playerOverlayAutoplayRenderer
-    ),
-    "videoId"
-  );
-  if (autoplayVid) return autoplayVid;
 
   return null;
 }

@@ -20,7 +20,9 @@ import {
 import {
   extractChannelInfo,
   extractFromNavigateDetail,
+  extractVideoIdFromPayload,
   extractVideoIdFromUrl,
+  isSameMediaTarget,
 } from "../src/shared/yt-extractor.ts";
 import {
   buildRestoreUrl,
@@ -57,9 +59,13 @@ test("manifest.json validation across chromium-mv3, chromium-mv2, and gecko-mv2"
   );
   assert.equal(gecko.manifest_version, 2);
   assert.equal(gecko.browser_specific_settings.gecko.id, "deadbolt@deadbolt.invalid");
+  assert.equal(gecko.browser_specific_settings.gecko.strict_min_version, "128.0");
   assert.deepEqual(gecko.browser_specific_settings.gecko.data_collection_permissions, {
     required: ["none"],
   });
+  assert.equal(gecko.content_scripts[0].world, "MAIN");
+  assert.ok(gecko.content_scripts[0].js.includes("yt-main.js"));
+  assert.equal(gecko.content_scripts[0].run_at, "document_start");
   assert.equal(gecko.background.persistent, true);
   assert.ok(gecko.web_accessible_resources.includes("yt-main.js"));
 
@@ -1289,4 +1295,297 @@ test("Cross-channel handle pollution regression: /browse without videoId, bare #
     handle: "@someotherhandle",
   });
   assert.equal(storageState.handleToChannelId["@someotherhandle"], undefined);
+});
+
+test("extractVideoIdFromPayload ignores autoplay next videoId and isSameMediaTarget handles query normalization", () => {
+  const onlyAutoplay = {
+    playerOverlays: {
+      playerOverlayRenderer: {
+        autoplay: {
+          playerOverlayAutoplayRenderer: {
+            videoId: "NEXT_VIDEO_ID_999",
+          },
+        },
+      },
+    },
+  };
+  assert.equal(extractVideoIdFromPayload(onlyAutoplay), null);
+
+  assert.equal(
+    isSameMediaTarget(
+      "https://www.youtube.com/watch?v=abc123",
+      "https://www.youtube.com/watch?v=abc123&pp=ygU&t=12s",
+      "abc123",
+      "abc123"
+    ),
+    true
+  );
+  assert.equal(
+    isSameMediaTarget(
+      "https://www.youtube.com/watch?v=abc123",
+      "https://www.youtube.com/watch?v=xyz789",
+      "abc123",
+      "xyz789"
+    ),
+    false
+  );
+  assert.equal(
+    isSameMediaTarget(
+      "https://www.youtube.com/@chan?tab=videos",
+      "https://www.youtube.com/@chan?view=0",
+      null,
+      null
+    ),
+    true
+  );
+});
+
+test("FailClosedGuard refuses to block if tab is hidden when timer callback fires", () => {
+  let hidden = false;
+  let scheduledCb = null;
+  let blockedReason = null;
+
+  const guard = new FailClosedGuard({
+    isHidden: () => hidden,
+    timerHost: {
+      setTimeout(cb) {
+        scheduledCb = cb;
+        return 11;
+      },
+      clearTimeout() {},
+    },
+    onPending: () => {},
+    onAllow: () => {},
+    onBlock: (reason) => {
+      blockedReason = reason;
+    },
+  });
+
+  guard.evaluate(ALLOWLIST_RULE, {
+    url: "https://www.youtube.com/watch?v=raceVid1",
+    channelId: null,
+  });
+  assert.equal(typeof scheduledCb, "function");
+
+  // Simulate tab becoming hidden right before queued timeout fires
+  hidden = true;
+  scheduledCb();
+  assert.equal(blockedReason, null);
+});
+
+test("Background-tab & MAIN-before-ISOLATED recovery: request-resolve, forceEmit on visibilitychange, cosmetic replaceState, and fetch(Request)", async () => {
+  const ytMainCode = fs.readFileSync(path.join(distDir, "gecko-mv2", "yt-main.js"), "utf8");
+  const ytIsoCode = fs.readFileSync(path.join(distDir, "gecko-mv2", "yt-isolated.js"), "utf8");
+  const geckoManifest = JSON.parse(
+    fs.readFileSync(path.join(distDir, "gecko-mv2", "manifest.json"), "utf8")
+  );
+
+  const listeners = new Map();
+  const docListeners = new Map();
+  const addListener = (map, type, fn) => {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+  };
+  const dispatch = (map, type, eventObj) => {
+    for (const fn of map.get(type) ?? []) {
+      fn(eventObj);
+    }
+  };
+
+  class MockElement {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = new Map();
+      this.children = [];
+      this.id = "";
+      this.textContent = "";
+      this.src = "";
+      this.async = true;
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k) { this.attrs.delete(k); }
+    hasAttribute(k) { return this.attrs.has(k); }
+    appendChild(child) {
+      this.children.push(child);
+      if (child.id) elementsById.set(child.id, child);
+      return child;
+    }
+    prepend(child) {
+      this.children.unshift(child);
+      if (child.tagName === "SCRIPT") injectedScripts.push(child.src);
+      return child;
+    }
+    remove() {}
+    addEventListener() {}
+  }
+
+  const elementsById = new Map();
+  const injectedScripts = [];
+  const replaceCalls = [];
+  const scheduledPolls = [];
+  let nextTimerId = 1;
+  const docEl = new MockElement("html");
+  const headEl = new MockElement("head");
+  const locationObj = {
+    href: "https://www.youtube.com/watch?v=bgVid123",
+    origin: "https://www.youtube.com",
+    replace(url) { replaceCalls.push(url); },
+  };
+  const storageState = {
+    activeRule: {
+      locked: true,
+      remaining_monotonic_secs: 3600,
+      blocked_exes: [],
+      blocked_window_titles: [],
+      youtube: ALLOWLIST_RULE,
+    },
+    handleToChannelId: {},
+  };
+
+  const docObj = {
+    head: headEl,
+    documentElement: docEl,
+    visibilityState: "hidden",
+    createElement(tag) { return new MockElement(tag); },
+    getElementById(id) { return elementsById.get(id) ?? null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) { addListener(docListeners, type, fn); },
+  };
+
+  let fetchResponder = async () => ({
+    clone() { return { async json() { return {}; } }; },
+  });
+
+  let vmCtx = null;
+  const sandbox = {
+    URL,
+    Request,
+    ArrayBuffer,
+    TextDecoder,
+    HTMLVideoElement: class extends MockElement {},
+    location: locationObj,
+    history: {
+      pushState() {},
+      replaceState(_s, _t, url) {
+        if (url) locationObj.href = new URL(String(url), locationObj.origin).href;
+      },
+    },
+    document: docObj,
+    fetch: (input, init) => fetchResponder(input, init),
+    setTimeout(cb, ms) {
+      const id = nextTimerId++;
+      scheduledPolls.push({ id, cb, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = scheduledPolls.find((p) => p.id === id);
+      if (t) t.cleared = true;
+    },
+    addEventListener(type, fn) { addListener(listeners, type, fn); },
+    postMessage(data) { dispatch(listeners, "message", { source: vmCtx, data }); },
+    chrome: {
+      runtime: {
+        getManifest: () => geckoManifest,
+        getURL: (p) => `moz-extension://test/${p}`,
+      },
+      storage: {
+        local: {
+          get(keys, cb) {
+            const out = {};
+            for (const k of keys) out[k] = storageState[k];
+            cb(out);
+          },
+          set(items, cb) {
+            Object.assign(storageState, items);
+            if (cb) cb();
+          },
+        },
+        onChanged: { addListener() {} },
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.top = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  vmCtx = vm.runInContext("window", ctx);
+
+  // Run yt-main.js FIRST (native world:"MAIN" order before yt-isolated.js attaches listeners)
+  vm.runInContext(ytMainCode, ctx);
+  // Simulate delayed ytInitialPlayerResponse arriving while tab is still hidden during a dom-poll
+  assert.ok(scheduledPolls.some((p) => p.ms >= 1400), "expected extended poll delays past 800ms");
+  sandbox.ytInitialPlayerResponse = {
+    videoDetails: {
+      videoId: "bgVid123",
+      channelId: "UC_allowed_channel_123456",
+    },
+  };
+  const poll50 = scheduledPolls.find((p) => p.ms === 50);
+  poll50.cb(); // sets lastPostSignature to dom-poll|...|UC_allowed_channel_123456 while no isolated listener exists
+
+  // Now run yt-isolated.js — it MUST NOT inject a duplicate <script src="yt-main.js">
+  // and its request-resolve handshake MUST recover the channelId immediately!
+  vm.runInContext(ytIsoCode, ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(injectedScripts.length, 0, "gecko-mv2 must not double-inject yt-main.js");
+  assert.equal(replaceCalls.length, 0);
+  assert.equal(docEl.getAttribute("data-deadbolt-pending"), null);
+
+  // Cosmetic query-param replaceState on the exact same videoId must NOT wipe resolved state
+  sandbox.history.replaceState(null, "", "/watch?v=bgVid123&pp=ygU&t=10s");
+  assert.equal(docEl.getAttribute("data-deadbolt-pending"), null);
+  assert.equal(replaceCalls.length, 0);
+
+  // Switch to visible — must stay allowed and never block
+  docObj.visibilityState = "visible";
+  dispatch(docListeners, "visibilitychange", {});
+  assert.equal(docEl.getAttribute("data-deadbolt-pending"), null);
+  assert.equal(replaceCalls.length, 0);
+
+  // fetch(new Request(...)) extracts reqVideoId from Request body without blocking
+  fetchResponder = async () => ({
+    clone() {
+      return {
+        async json() {
+          return {
+            contents: {
+              twoColumnWatchNextResults: {
+                results: {
+                  results: {
+                    contents: [
+                      {
+                        videoSecondaryInfoRenderer: {
+                          owner: {
+                            videoOwnerRenderer: {
+                              navigationEndpoint: {
+                                browseEndpoint: {
+                                  browseId: "UC_allowed_channel_123456",
+                                  canonicalBaseUrl: "/@allowedchan",
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          };
+        },
+      };
+    },
+  });
+  await sandbox.fetch(
+    new Request("https://www.youtube.com/youtubei/v1/next", {
+      method: "POST",
+      body: JSON.stringify({ videoId: "bgVid123" }),
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(replaceCalls.length, 0);
 });

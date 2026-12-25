@@ -104,7 +104,7 @@ export class FailClosedGuard {
       ) {
         this.timerHandle = this.timerHost.setTimeout(() => {
           this.timerHandle = null;
-          if (!this.latestCtx) return;
+          if (this.isHidden() || !this.latestCtx) return;
           const lateDecision = evaluateYoutubeAccess(this.latestRule, this.latestCtx);
           const lateClassified = classifyYoutubeUrl(this.latestCtx.url);
           if (lateDecision.action !== "allow") {

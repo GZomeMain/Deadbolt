@@ -137,10 +137,20 @@ function buildManifests(keyB64) {
 
   const geckoMv2 = {
     ...mv2Base,
+    content_scripts: [
+      {
+        matches: YOUTUBE_MATCHES,
+        js: ["yt-main.js"],
+        run_at: "document_start",
+        world: "MAIN",
+        all_frames: true,
+      },
+      ...mv2Base.content_scripts,
+    ],
     browser_specific_settings: {
       gecko: {
         id: "deadbolt@deadbolt.invalid",
-        strict_min_version: "109.0",
+        strict_min_version: "128.0",
         data_collection_permissions: {
           required: ["none"],
         },
